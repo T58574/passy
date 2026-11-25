@@ -1,0 +1,11 @@
+{
+  "name": "passy-workspace",
+  "private": true,
+  "scripts": {
+    "postinstall": "npm --prefix apps/passy-app install",
+    "dev": "npm --prefix apps/passy-app run dev",
+    "build": "npm --prefix apps/passy-app run build",
+    "check": "npm --prefix apps/passy-app run check",
+    "tauri": "npm --prefix apps/passy-app run tauri --"
+  }
+}
