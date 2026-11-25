@@ -1,0 +1,18 @@
+# Rust
+/target
+Cargo.lock
+
+# Node / Frontend
+node_modules/
+dist/
+.svelte-kit/
+
+# Tauri / Mobile builds
+apps/passy-app/src-tauri/gen/
+apps/passy-app/src-tauri/target/
+
+# Local vault files & secrets
+*.passy
+*.passy.bak*
+.env
+.env.*
