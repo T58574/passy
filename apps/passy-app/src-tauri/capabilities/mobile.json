@@ -1,0 +1,9 @@
+{
+  "identifier": "mobile",
+  "description": "Mobile capabilities for Passy",
+  "windows": ["main"],
+  "platforms": ["android", "iOS"],
+  "permissions": [
+    "biometric:default"
+  ]
+}

@@ -1,6 +1,10 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from "svelte";
   import {
+    biometricCipher,
+    checkStatus as checkBiometricStatus,
+  } from "@tauri-apps/plugin-biometric";
+  import {
     api,
     formatDate,
     formatTotpCode,
@@ -63,6 +67,13 @@
   let totpTimer: ReturnType<typeof setInterval> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const isAndroid =
+    typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+  let biometricAvailable = $state(false);
+  let biometricBusy = $state(false);
+  let biometricPromptDismissed = $state(false);
+  let autoBiometricTried = $state(false);
+
   function showToast(msg: string) {
     toastMessage = msg;
     if (toastTimer) clearTimeout(toastTimer);
@@ -71,10 +82,95 @@
     }, 1800);
   }
 
+  async function initBiometrics() {
+    try {
+      const bio = await checkBiometricStatus();
+      biometricAvailable = Boolean(bio.isAvailable);
+    } catch {
+      biometricAvailable = false;
+    }
+  }
+
+  async function handleBiometricUnlock() {
+    if (biometricBusy || !biometricAvailable || !status?.biometric_enrolled) return;
+    biometricBusy = true;
+    authError = "";
+    try {
+      const blob = await api.getBiometricBlob();
+      const { data } = await biometricCipher("Unlock Passy", {
+        title: "Unlock Passy",
+        subtitle: "Use your fingerprint instead of master password",
+        cancelTitle: "Use password",
+        dataToDecrypt: blob,
+      });
+      status = await api.unlockVault(data);
+      masterPassword = "";
+      confirmPassword = "";
+      await loadServices();
+      tab = "search";
+      await focusSearch();
+    } catch (err) {
+      const msg = String(err);
+      if (!/cancel/i.test(msg)) {
+        authError = `Fingerprint unlock failed: ${msg}`;
+      }
+    } finally {
+      biometricBusy = false;
+    }
+  }
+
+  async function handleEnableBiometric() {
+    if (biometricBusy || !biometricAvailable) return;
+    biometricBusy = true;
+    try {
+      const secret = await api.getBiometricSecretForEnroll();
+      const { data } = await biometricCipher("Enable fingerprint unlock", {
+        title: "Enable Fingerprint",
+        subtitle: "Confirm your fingerprint to unlock Passy",
+        cancelTitle: "Cancel",
+        dataToEncrypt: secret,
+      });
+      await api.saveBiometricBlob(data);
+      status = await api.getStatus();
+      biometricPromptDismissed = true;
+      showToast("Fingerprint unlock enabled");
+    } catch (err) {
+      const msg = String(err);
+      if (!/cancel/i.test(msg)) {
+        showToast(`Fingerprint setup failed: ${msg}`);
+      }
+    } finally {
+      biometricBusy = false;
+    }
+  }
+
+  async function handleDisableBiometric() {
+    if (biometricBusy) return;
+    biometricBusy = true;
+    try {
+      await api.clearBiometricBlob();
+      status = await api.getStatus();
+      showToast("Fingerprint unlock disabled");
+    } catch (err) {
+      showToast(`Failed: ${err}`);
+    } finally {
+      biometricBusy = false;
+    }
+  }
+
   async function refreshStatus() {
+    await initBiometrics();
     status = await api.getStatus();
     if (status.unlocked) {
       await loadServices();
+    } else if (
+      status.exists &&
+      biometricAvailable &&
+      status.biometric_enrolled &&
+      !autoBiometricTried
+    ) {
+      autoBiometricTried = true;
+      void handleBiometricUnlock();
     }
   }
 
@@ -119,6 +215,7 @@
     expandedId = null;
     syncSession = null;
     auditReport = null;
+    autoBiometricTried = false;
     status = await api.getStatus();
   }
 
@@ -422,7 +519,7 @@
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
-<div class="shell">
+<div class="shell" class:android={isAndroid}>
   <!-- Top Header -->
   <header class="topbar">
     <button class="brand" onclick={() => status?.unlocked && openSearchTab()}>
@@ -477,6 +574,27 @@
           <button class="primary-btn" type="submit" disabled={loading}>
             {loading ? "Decrypting..." : status.exists ? "Unlock Vault" : "Create Vault"}
           </button>
+          {#if status.exists && biometricAvailable && status.biometric_enrolled}
+            <button
+              class="biometric-btn"
+              type="button"
+              onclick={handleBiometricUnlock}
+              disabled={biometricBusy}
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9">
+                <path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4" />
+                <path d="M14 13.12c0 2.38 0 6.38-1 8.88" />
+                <path d="M17.29 21.02c.12-.6.43-2.3.5-3.02" />
+                <path d="M2 12a10 10 0 0 1 18-6" />
+                <path d="M2 16h.01" />
+                <path d="M21.8 16c.2-2 .131-5.354 0-6" />
+                <path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2" />
+                <path d="M8.65 22c.21-.66.45-1.32.57-2" />
+                <path d="M9 6.8a6 6 0 0 1 9 5.2v2" />
+              </svg>
+              <span>{biometricBusy ? "Waiting for fingerprint..." : "Unlock with Fingerprint"}</span>
+            </button>
+          {/if}
         </form>
       </div>
     {:else if tab === "search"}
@@ -485,6 +603,32 @@
         <div class="panel-header">
           <span class="panel-title">Search</span>
         </div>
+
+        {#if biometricAvailable && !status.biometric_enrolled && !biometricPromptDismissed}
+          <div class="biometric-banner">
+            <div class="banner-copy">
+              <strong>Enable Fingerprint Unlock?</strong>
+              <span>Use your fingerprint instead of typing the master password next time.</span>
+            </div>
+            <div class="banner-actions">
+              <button
+                class="mini-btn accent"
+                type="button"
+                onclick={handleEnableBiometric}
+                disabled={biometricBusy}
+              >
+                Enable
+              </button>
+              <button
+                class="mini-btn"
+                type="button"
+                onclick={() => (biometricPromptDismissed = true)}
+              >
+                Not now
+              </button>
+            </div>
+          </div>
+        {/if}
 
         <div class="search-box">
           <input
@@ -877,6 +1021,36 @@
             {/if}
           </section>
 
+          {#if biometricAvailable}
+            <section class="settings-card">
+              <h3>Fingerprint Unlock</h3>
+              <p class="hint-text">
+                {status.biometric_enrolled
+                  ? "Fingerprint unlock is active. Passy will prompt for your fingerprint instead of the master password."
+                  : "Use your device fingerprint to unlock Passy quickly without typing your master password."}
+              </p>
+              {#if status.biometric_enrolled}
+                <button
+                  class="mini-btn full"
+                  type="button"
+                  onclick={handleDisableBiometric}
+                  disabled={biometricBusy}
+                >
+                  Disable Fingerprint Unlock
+                </button>
+              {:else}
+                <button
+                  class="primary-btn"
+                  type="button"
+                  onclick={handleEnableBiometric}
+                  disabled={biometricBusy}
+                >
+                  Enable Fingerprint Unlock
+                </button>
+              {/if}
+            </section>
+          {/if}
+
           <section class="settings-card">
             <div class="meta-row">
               <span>Quick Hotkey (Windows)</span>
@@ -938,16 +1112,22 @@
     height: 100%;
     display: flex;
     flex-direction: column;
-    padding: 12px 12px env(safe-area-inset-bottom, 10px);
-    gap: 10px;
+    padding: max(env(safe-area-inset-top, 0px), 10px) 12px max(env(safe-area-inset-bottom, 0px), 10px);
+    gap: 8px;
     background: var(--bg-app);
+  }
+
+  .shell.android {
+    padding-top: max(env(safe-area-inset-top, 0px), 40px);
+    padding-bottom: max(env(safe-area-inset-bottom, 0px), 18px);
   }
 
   .topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 4px 8px;
+    padding: 2px 8px;
+    min-height: 36px;
   }
 
   .brand {
@@ -985,10 +1165,10 @@
     flex: 1;
     min-height: 0;
     border-radius: var(--radius-panel);
-    padding: 16px 14px;
+    padding: 14px 12px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
     overflow: hidden;
     background: linear-gradient(160deg, #272834 0%, #191a22 55%, #121318 100%);
   }
@@ -1494,5 +1674,59 @@
     font-size: 13px;
     pointer-events: none;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+
+  .biometric-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 500;
+    transition: background 0.15s, transform 0.12s;
+  }
+  .biometric-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+  }
+  .biometric-btn:active {
+    transform: scale(0.98);
+  }
+
+  .biometric-banner {
+    background: rgba(14, 14, 18, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 16px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .banner-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 13px;
+  }
+  .banner-copy span {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .banner-actions {
+    display: flex;
+    gap: 8px;
+  }
+
+  .mini-btn.accent {
+    background: #ffffff;
+    color: #111114;
+    font-weight: 600;
   }
 </style>

@@ -47,6 +47,7 @@ export interface VaultStatus {
   account_count: number;
   vault_path: string;
   hotkey: string;
+  biometric_enrolled: boolean;
 }
 
 export interface TotpCode {
@@ -148,6 +149,12 @@ export const api = {
   exportJson: () => invoke<string>("export_vault_json"),
   importJson: (jsonStr: string) =>
     invoke<MergeReport>("import_vault_json", { jsonStr }),
+  getBiometricSecretForEnroll: () =>
+    invoke<string>("get_biometric_secret_for_enroll"),
+  saveBiometricBlob: (blob: string) =>
+    invoke<void>("save_biometric_blob", { blob }),
+  getBiometricBlob: () => invoke<string>("get_biometric_blob"),
+  clearBiometricBlob: () => invoke<void>("clear_biometric_blob"),
 };
 
 export function gradientCss(g: ServiceGradient): string {

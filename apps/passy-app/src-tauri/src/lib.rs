@@ -22,6 +22,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 struct VaultRuntime {
     vault_path: PathBuf,
+    biometric_blob_path: PathBuf,
     vault: Option<Vault>,
     master_password: Option<Zeroizing<String>>,
     sync_server: Option<ActiveSyncServer>,
@@ -30,12 +31,29 @@ struct VaultRuntime {
 
 impl VaultRuntime {
     fn new(vault_path: PathBuf) -> Self {
+        let biometric_blob_path = vault_path.with_file_name("biometric.enc");
         Self {
             vault_path,
+            biometric_blob_path,
             vault: None,
             master_password: None,
             sync_server: None,
             clipboard_gen: 0,
+        }
+    }
+
+    fn status(&self) -> VaultStatus {
+        VaultStatus {
+            exists: self.vault_path.exists(),
+            unlocked: self.vault.is_some(),
+            account_count: self
+                .vault
+                .as_ref()
+                .map(|v| v.active_accounts().count())
+                .unwrap_or(0),
+            vault_path: self.vault_path.to_string_lossy().into_owned(),
+            hotkey: "Alt+Space".into(),
+            biometric_enrolled: self.biometric_blob_path.exists(),
         }
     }
 
@@ -66,6 +84,7 @@ struct VaultStatus {
     account_count: usize,
     vault_path: String,
     hotkey: String,
+    biometric_enrolled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,20 +97,7 @@ struct ServiceView {
 #[tauri::command]
 async fn get_vault_status(state: State<'_, SharedState>) -> Result<VaultStatus, String> {
     let guard = state.lock().await;
-    let exists = guard.vault_path.exists();
-    let unlocked = guard.vault.is_some();
-    let account_count = guard
-        .vault
-        .as_ref()
-        .map(|v| v.active_accounts().count())
-        .unwrap_or(0);
-    Ok(VaultStatus {
-        exists,
-        unlocked,
-        account_count,
-        vault_path: guard.vault_path.to_string_lossy().into_owned(),
-        hotkey: "Alt+Space".into(),
-    })
+    Ok(guard.status())
 }
 
 #[tauri::command]
@@ -107,13 +113,7 @@ async fn create_vault(
     storage::save_vault(&guard.vault_path, &vault, &master_password).map_err(|e| e.to_string())?;
     guard.vault = Some(vault);
     guard.master_password = Some(Zeroizing::new(master_password));
-    Ok(VaultStatus {
-        exists: true,
-        unlocked: true,
-        account_count: 0,
-        vault_path: guard.vault_path.to_string_lossy().into_owned(),
-        hotkey: "Alt+Space".into(),
-    })
+    Ok(guard.status())
 }
 
 #[tauri::command]
@@ -124,16 +124,50 @@ async fn unlock_vault(
     let mut guard = state.lock().await;
     let vault =
         storage::load_vault(&guard.vault_path, &master_password).map_err(|e| e.to_string())?;
-    let count = vault.active_accounts().count();
     guard.vault = Some(vault);
     guard.master_password = Some(Zeroizing::new(master_password));
-    Ok(VaultStatus {
-        exists: true,
-        unlocked: true,
-        account_count: count,
-        vault_path: guard.vault_path.to_string_lossy().into_owned(),
-        hotkey: "Alt+Space".into(),
-    })
+    Ok(guard.status())
+}
+
+#[tauri::command]
+async fn get_biometric_secret_for_enroll(state: State<'_, SharedState>) -> Result<String, String> {
+    let guard = state.lock().await;
+    if guard.vault.is_none() {
+        return Err("Vault is locked".into());
+    }
+    guard
+        .master_password
+        .as_ref()
+        .map(|pw| pw.as_str().to_owned())
+        .ok_or_else(|| "Master password unavailable".into())
+}
+
+#[tauri::command]
+async fn save_biometric_blob(blob: String, state: State<'_, SharedState>) -> Result<(), String> {
+    let guard = state.lock().await;
+    if guard.vault.is_none() {
+        return Err("Vault is locked".into());
+    }
+    std::fs::write(&guard.biometric_blob_path, blob.trim().as_bytes())
+        .map_err(|e| format!("Failed to save biometric key: {e}"))
+}
+
+#[tauri::command]
+async fn get_biometric_blob(state: State<'_, SharedState>) -> Result<String, String> {
+    let guard = state.lock().await;
+    std::fs::read_to_string(&guard.biometric_blob_path)
+        .map(|s| s.trim().to_owned())
+        .map_err(|e| format!("Biometric key not found: {e}"))
+}
+
+#[tauri::command]
+async fn clear_biometric_blob(state: State<'_, SharedState>) -> Result<(), String> {
+    let guard = state.lock().await;
+    if guard.biometric_blob_path.exists() {
+        std::fs::remove_file(&guard.biometric_blob_path)
+            .map_err(|e| format!("Failed to remove biometric key: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -442,7 +476,9 @@ pub fn run() {
 
     #[cfg(mobile)]
     {
-        builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+        builder = builder
+            .plugin(tauri_plugin_barcode_scanner::init())
+            .plugin(tauri_plugin_biometric::init());
     }
 
     #[cfg(desktop)]
@@ -510,6 +546,10 @@ pub fn run() {
             import_vault_encrypted,
             export_vault_json,
             import_vault_json,
+            get_biometric_secret_for_enroll,
+            save_biometric_blob,
+            get_biometric_blob,
+            clear_biometric_blob,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Passy");
