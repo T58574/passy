@@ -124,6 +124,12 @@ export const api = {
   updateAccount: (input: UpdateAccountInput) =>
     invoke<Account>("update_account", { input }),
   deleteAccount: (id: string) => invoke<void>("delete_account", { id }),
+  renameService: (oldName: string, newName: string) =>
+    invoke<number>("rename_service", { oldName, newName }),
+  deleteService: (service: string) =>
+    invoke<number>("delete_service", { service }),
+  resetVault: (deleteVaultFile = false) =>
+    invoke<VaultStatus>("reset_vault", { deleteVaultFile }),
   generatePassword: (length = 20, includeSymbols = true) =>
     invoke<string>("generate_password", { length, includeSymbols }),
   getTotpCode: (config: TotpConfig) =>
@@ -158,7 +164,11 @@ export const api = {
 };
 
 export function gradientCss(g: ServiceGradient): string {
-  return `linear-gradient(${g.angle}deg, ${g.from} 0%, ${g.via} 52%, ${g.to} 100%)`;
+  return [
+    `radial-gradient(125% 85% at 14% 4%, ${g.from}cc 0%, transparent 62%)`,
+    `radial-gradient(110% 80% at 92% 96%, ${g.via}dd 0%, transparent 64%)`,
+    `linear-gradient(${g.angle}deg, ${g.via} 0%, ${g.to} 100%)`,
+  ].join(", ");
 }
 
 export function formatDate(iso: string): string {

@@ -260,6 +260,66 @@ async fn delete_account(id: String, state: State<'_, SharedState>) -> Result<(),
 }
 
 #[tauri::command]
+async fn rename_service(
+    old_name: String,
+    new_name: String,
+    state: State<'_, SharedState>,
+) -> Result<usize, String> {
+    if new_name.trim().is_empty() {
+        return Err("Service name cannot be empty".into());
+    }
+    let mut guard = state.lock().await;
+    let count = {
+        let vault = guard.vault.as_mut().ok_or("Vault is locked")?;
+        vault.rename_service(&old_name, &new_name)
+    };
+    if count == 0 {
+        return Err("Service not found".into());
+    }
+    guard.save()?;
+    Ok(count)
+}
+
+#[tauri::command]
+async fn delete_service(service: String, state: State<'_, SharedState>) -> Result<usize, String> {
+    let mut guard = state.lock().await;
+    let count = {
+        let vault = guard.vault.as_mut().ok_or("Vault is locked")?;
+        vault.delete_service(&service)
+    };
+    if count == 0 {
+        return Err("Service not found".into());
+    }
+    guard.save()?;
+    Ok(count)
+}
+
+#[tauri::command]
+async fn reset_vault(
+    delete_vault_file: Option<bool>,
+    state: State<'_, SharedState>,
+) -> Result<VaultStatus, String> {
+    let mut guard = state.lock().await;
+    if delete_vault_file.unwrap_or(false) {
+        guard.lock();
+        if guard.vault_path.exists() {
+            let _ = std::fs::remove_file(&guard.vault_path);
+        }
+        if guard.biometric_blob_path.exists() {
+            let _ = std::fs::remove_file(&guard.biometric_blob_path);
+        }
+        return Ok(guard.status());
+    }
+
+    {
+        let vault = guard.vault.as_mut().ok_or("Vault is locked")?;
+        vault.clear_all();
+    }
+    guard.save()?;
+    Ok(guard.status())
+}
+
+#[tauri::command]
 fn generate_password(length: usize, include_symbols: bool) -> String {
     model::generate_password(length, include_symbols)
 }
@@ -532,6 +592,9 @@ pub fn run() {
             add_account,
             update_account,
             delete_account,
+            rename_service,
+            delete_service,
+            reset_vault,
             generate_password,
             get_totp_code,
             parse_totp_input,

@@ -206,6 +206,62 @@ impl Vault {
         false
     }
 
+    pub fn rename_service(&mut self, old_name: &str, new_name: &str) -> usize {
+        let new_trimmed = new_name.trim();
+        if new_trimmed.is_empty() {
+            return 0;
+        }
+        let needle = old_name.trim().to_lowercase();
+        let now = Utc::now();
+        let mut updated = 0usize;
+        for acc in self.accounts.iter_mut().filter(|a| !a.deleted) {
+            let current = if acc.service.trim().is_empty() {
+                "other".to_string()
+            } else {
+                acc.service.trim().to_lowercase()
+            };
+            if current == needle {
+                acc.service = new_trimmed.to_string();
+                acc.updated_at = now;
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            self.updated_at = now;
+        }
+        updated
+    }
+
+    pub fn delete_service(&mut self, service_name: &str) -> usize {
+        let needle = service_name.trim().to_lowercase();
+        let now = Utc::now();
+        let mut deleted = 0usize;
+        for acc in self.accounts.iter_mut().filter(|a| !a.deleted) {
+            let current = if acc.service.trim().is_empty() {
+                "other".to_string()
+            } else {
+                acc.service.trim().to_lowercase()
+            };
+            if current == needle {
+                acc.deleted = true;
+                acc.updated_at = now;
+                deleted += 1;
+            }
+        }
+        if deleted > 0 {
+            self.updated_at = now;
+        }
+        deleted
+    }
+
+    pub fn clear_all(&mut self) {
+        for acc in &mut self.accounts {
+            acc.zeroize();
+        }
+        self.accounts.clear();
+        self.updated_at = Utc::now();
+    }
+
     pub fn services(&self) -> Vec<ServiceSummary> {
         let mut counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
@@ -300,41 +356,41 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     true
 }
 
-/// Curated dark-theme-friendly pastel/moody gradient palettes inspired by the Figma mockup.
-/// Deterministically maps any service name to a distinct, harmonious gradient.
+/// Curated deep-luminous dark-theme gradient palettes (avoiding muddy grey midtones).
+/// Deterministically maps any service name to a rich, high-contrast dark mesh backdrop.
 pub fn gradient_for_service(service: &str) -> ServiceGradient {
     const PALETTES: &[(&str, &str, &str)] = &[
-        ("#6c72b8", "#8f7db2", "#cca3cc"), // Lavender mist (Google style)
-        ("#353b48", "#232733", "#15171e"), // Obsidian slate (Steam style)
-        ("#b66b6b", "#778a94", "#6fa89c"), // Terracotta to seafoam (Search hub style)
-        ("#5b6abf", "#6d5b97", "#a5698f"), // Indigo plum
-        ("#3b7a8c", "#4b6b8a", "#786b99"), // Arctic teal to twilight
-        ("#8c5e78", "#6b5d8c", "#547694"), // Dusty rose to steel blue
-        ("#4c8577", "#48748a", "#5f6899"), // Sage emerald to slate
-        ("#9e6b5c", "#8f6a7d", "#6d749c"), // Warm copper to periwinkle
-        ("#526c8c", "#5e7d8a", "#7da398"), // Nordic blue to mint
-        ("#7d629e", "#636fa4", "#5c8ca4"), // Amethyst to ocean
-        ("#8c6954", "#7d5e6d", "#5e5c7a"), // Amber dusk
-        ("#4a7c6b", "#5c7566", "#7a7862"), // Moss & olive mist
+        ("#4c57b8", "#2d2a5e", "#171824"), // Royal Indigo (Google)
+        ("#2a4d6e", "#1b2840", "#11141e"), // Deep Steam Sapphire
+        ("#9e3f5c", "#4d2240", "#17141f"), // Velvet Rose Noir
+        ("#2c7a7b", "#1c3d4d", "#11171f"), // Deep Ocean Teal
+        ("#6d44b8", "#35215c", "#151320"), // Amethyst Dusk
+        ("#b05a3a", "#52282a", "#18141a"), // Smoked Terracotta
+        ("#2f7a5b", "#1c3d38", "#111819"), // Forest Emerald
+        ("#3d63a8", "#253057", "#131622"), // Cobalt Midnight
+        ("#8a4678", "#42234a", "#17131e"), // Plum Aurora
+        ("#3c788a", "#23384a", "#121720"), // Glacier Slate
+        ("#94682e", "#45301f", "#171514"), // Warm Bronze Noir
+        ("#536399", "#2a2f4d", "#141621"), // Nordic Periwinkle
     ];
 
     let normalized = service.trim().to_lowercase();
-    if normalized == "google" {
+    if normalized.contains("google") || normalized.contains("gmail") {
         let (f, v, t) = PALETTES[0];
         return ServiceGradient {
             from: f.to_string(),
             via: v.to_string(),
             to: t.to_string(),
-            angle: 160,
+            angle: 155,
         };
     }
-    if normalized == "steam" {
+    if normalized.contains("steam") {
         let (f, v, t) = PALETTES[1];
         return ServiceGradient {
             from: f.to_string(),
             via: v.to_string(),
             to: t.to_string(),
-            angle: 170,
+            angle: 165,
         };
     }
 
@@ -346,7 +402,7 @@ pub fn gradient_for_service(service: &str) -> ServiceGradient {
     }
 
     let idx = (hash as usize) % PALETTES.len();
-    let angle = 135 + ((hash >> 8) % 60) as u16;
+    let angle = 140 + ((hash >> 8) % 45) as u16;
     let (f, v, t) = PALETTES[idx];
     ServiceGradient {
         from: f.to_string(),

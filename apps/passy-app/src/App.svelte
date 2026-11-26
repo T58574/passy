@@ -20,6 +20,21 @@
   } from "./lib/api";
 
   type Tab = "search" | "service" | "add" | "audit" | "settings";
+  type NavState = {
+    tab: Tab;
+    serviceName: string | null;
+    expandedId: string | null;
+  };
+
+  const AUTOLOCK_STORAGE_KEY = "passy_autolock_minutes";
+  const NAV_STORAGE_KEY = "passy_nav_state";
+  const AUTOLOCK_OPTIONS = [
+    { label: "1 min", value: 1 },
+    { label: "5 min", value: 5 },
+    { label: "15 min", value: 15 },
+    { label: "30 min", value: 30 },
+    { label: "Never", value: 0 },
+  ];
 
   let status = $state<VaultStatus | null>(null);
   let tab = $state<Tab>("search");
@@ -34,12 +49,18 @@
   let services = $state<ServiceSummary[]>([]);
   let searchResults = $state<Account[]>([]);
 
-  // Active service view
+  // Active service view & cell management
   let currentService = $state<ServiceView | null>(null);
   let expandedId = $state<string | null>(null);
   let totpMap = $state<Record<string, TotpCode>>({});
   let copiedKey = $state<string | null>(null);
   let toastMessage = $state<string | null>(null);
+
+  // Service rename / delete sheet
+  let sheetService = $state<string | null>(null);
+  let renameValue = $state("");
+  let confirmDeleteService = $state(false);
+  let sheetBusy = $state(false);
 
   // Add / Edit form
   let editingAccountId = $state<string | null>(null);
@@ -56,16 +77,27 @@
   let breachChecking = $state(false);
   let auditError = $state("");
 
-  // Settings / Sync / Transfer
+  // Settings / Sync / Transfer / Reset
   let syncSession = $state<SyncSessionInfo | null>(null);
   let syncUriInput = $state("");
   let syncStatus = $state("");
   let transferPassword = $state("");
   let transferPayload = $state("");
   let transferStatus = $state("");
+  let autoLockMinutes = $state<number>(5);
+  let confirmResetStep = $state<"none" | "clear" | "factory">("none");
 
   let totpTimer: ReturnType<typeof setInterval> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+  let longPressTriggered = false;
+  let hiddenAt: number | null = null;
+  let suppressHistoryPush = false;
+
+  // Edge-swipe back state
+  let swipeStartX = 0;
+  let swipeStartY = 0;
+  let swipeTracking = false;
 
   const isAndroid =
     typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
@@ -79,7 +111,194 @@
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toastMessage = null;
-    }, 1800);
+    }, 2000);
+  }
+
+  function loadAutoLockSetting(): number {
+    try {
+      const raw = localStorage.getItem(AUTOLOCK_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (!Number.isNaN(parsed) && parsed >= 0) return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 5;
+  }
+
+  function setAutoLockSetting(minutes: number) {
+    autoLockMinutes = minutes;
+    try {
+      localStorage.setItem(AUTOLOCK_STORAGE_KEY, String(minutes));
+    } catch {
+      // ignore
+    }
+    showToast(
+      minutes === 0 ? "Auto-lock disabled" : `Auto-lock set to ${minutes} min`
+    );
+  }
+
+  function persistNavState() {
+    try {
+      const nav: NavState = {
+        tab,
+        serviceName: currentService?.service ?? null,
+        expandedId,
+      };
+      sessionStorage.setItem(NAV_STORAGE_KEY, JSON.stringify(nav));
+    } catch {
+      // ignore
+    }
+  }
+
+  function pushNavHistory() {
+    persistNavState();
+    if (suppressHistoryPush) return;
+    const nav: NavState = {
+      tab,
+      serviceName: currentService?.service ?? null,
+      expandedId,
+    };
+    try {
+      window.history.pushState(nav, "");
+    } catch {
+      // ignore
+    }
+  }
+
+  async function restoreNavState() {
+    try {
+      const raw = sessionStorage.getItem(NAV_STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as NavState;
+      suppressHistoryPush = true;
+      if (saved.tab === "service" && saved.serviceName) {
+        const view = await api.getServiceAccounts(saved.serviceName);
+        if (view.accounts.length > 0) {
+          currentService = view;
+          expandedId = saved.expandedId;
+          tab = "service";
+          await refreshTotpCodes();
+          return;
+        }
+      } else if (saved.tab === "audit") {
+        await openAuditTab(false);
+        return;
+      } else if (saved.tab === "settings") {
+        tab = "settings";
+        return;
+      }
+      tab = "search";
+    } catch {
+      tab = "search";
+    } finally {
+      suppressHistoryPush = false;
+    }
+  }
+
+  async function navigateBack(): Promise<boolean> {
+    if (sheetService) {
+      closeServiceSheet();
+      return true;
+    }
+    if (tab === "service" && expandedId) {
+      expandedId = null;
+      persistNavState();
+      return true;
+    }
+    if (tab !== "search") {
+      suppressHistoryPush = true;
+      await openSearchTab(false);
+      suppressHistoryPush = false;
+      return true;
+    }
+    return false;
+  }
+
+  async function handlePopState(e: PopStateEvent) {
+    if (!status?.unlocked) return;
+    if (sheetService) {
+      closeServiceSheet();
+      window.history.pushState({ tab, serviceName: currentService?.service ?? null, expandedId }, "");
+      return;
+    }
+
+    const state = e.state as NavState | null;
+    suppressHistoryPush = true;
+    try {
+      if (state && state.tab) {
+        if (state.tab === "service" && state.serviceName) {
+          currentService = await api.getServiceAccounts(state.serviceName);
+          expandedId = state.expandedId ?? null;
+          tab = "service";
+          await refreshTotpCodes();
+        } else if (state.tab === "audit") {
+          await openAuditTab(false);
+        } else if (state.tab === "settings") {
+          tab = "settings";
+        } else {
+          expandedId = null;
+          tab = "search";
+          await loadServices();
+        }
+      } else {
+        await navigateBack();
+      }
+      persistNavState();
+    } finally {
+      suppressHistoryPush = false;
+    }
+  }
+
+  function handleTouchStart(e: TouchEvent) {
+    if (!status?.unlocked || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    // Left-edge swipe gesture for back navigation
+    if (t.clientX <= 34 && (tab !== "search" || expandedId !== null || sheetService !== null)) {
+      swipeStartX = t.clientX;
+      swipeStartY = t.clientY;
+      swipeTracking = true;
+    } else {
+      swipeTracking = false;
+    }
+  }
+
+  function handleTouchEnd(e: TouchEvent) {
+    if (!swipeTracking || e.changedTouches.length !== 1) return;
+    swipeTracking = false;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - swipeStartX;
+    const dy = Math.abs(t.clientY - swipeStartY);
+    if (dx > 64 && dy < 56) {
+      void navigateBack();
+    }
+  }
+
+  async function handleVisibilityChange() {
+    if (!status?.unlocked) return;
+    if (document.hidden) {
+      hiddenAt = Date.now();
+      persistNavState();
+      return;
+    }
+    // Returned to foreground
+    if (hiddenAt !== null && autoLockMinutes > 0) {
+      const elapsedMs = Date.now() - hiddenAt;
+      if (elapsedMs >= autoLockMinutes * 60_000) {
+        hiddenAt = null;
+        await handleLock();
+        if (biometricAvailable && status?.biometric_enrolled) {
+          autoBiometricTried = true;
+          void handleBiometricUnlock();
+        }
+        return;
+      }
+    }
+    hiddenAt = null;
+    if (tab === "service" && currentService) {
+      void refreshTotpCodes();
+    }
   }
 
   async function initBiometrics() {
@@ -107,8 +326,11 @@
       masterPassword = "";
       confirmPassword = "";
       await loadServices();
-      tab = "search";
-      await focusSearch();
+      await restoreNavState();
+      window.history.replaceState(
+        { tab, serviceName: currentService?.service ?? null, expandedId },
+        ""
+      );
     } catch (err) {
       const msg = String(err);
       if (!/cancel/i.test(msg)) {
@@ -159,10 +381,16 @@
   }
 
   async function refreshStatus() {
+    autoLockMinutes = loadAutoLockSetting();
     await initBiometrics();
     status = await api.getStatus();
     if (status.unlocked) {
       await loadServices();
+      await restoreNavState();
+      window.history.replaceState(
+        { tab, serviceName: currentService?.service ?? null, expandedId },
+        ""
+      );
     } else if (
       status.exists &&
       biometricAvailable &&
@@ -200,7 +428,11 @@
       confirmPassword = "";
       await loadServices();
       tab = "search";
-      await focusSearch();
+      window.history.replaceState({ tab: "search", serviceName: null, expandedId: null }, "");
+      persistNavState();
+      if (!isAndroid) {
+        await focusSearch();
+      }
     } catch (err) {
       authError = String(err);
     } finally {
@@ -215,6 +447,8 @@
     expandedId = null;
     syncSession = null;
     auditReport = null;
+    sheetService = null;
+    confirmResetStep = "none";
     autoBiometricTried = false;
     status = await api.getStatus();
   }
@@ -224,18 +458,142 @@
     searchInputEl?.focus();
   }
 
-  async function openSearchTab() {
+  async function openSearchTab(pushHistory = true) {
     tab = "search";
     expandedId = null;
+    sheetService = null;
     await loadServices();
-    await focusSearch();
+    if (pushHistory) pushNavHistory();
+    if (!isAndroid) {
+      await focusSearch();
+    }
   }
 
   async function openService(serviceName: string, focusAccountId?: string) {
     currentService = await api.getServiceAccounts(serviceName);
     expandedId = focusAccountId ?? null;
     tab = "service";
+    pushNavHistory();
     await refreshTotpCodes();
+  }
+
+  function expandAccount(id: string) {
+    if (expandedId === id) {
+      expandedId = null;
+      persistNavState();
+      return;
+    }
+    expandedId = id;
+    pushNavHistory();
+  }
+
+  // Service cell management (rename / delete)
+  function openServiceSheet(serviceName: string) {
+    sheetService = serviceName;
+    renameValue = serviceName;
+    confirmDeleteService = false;
+  }
+
+  function closeServiceSheet() {
+    sheetService = null;
+    confirmDeleteService = false;
+  }
+
+  function startTileLongPress(serviceName: string) {
+    longPressTriggered = false;
+    if (longPressTimer) clearTimeout(longPressTimer);
+    longPressTimer = setTimeout(() => {
+      longPressTriggered = true;
+      openServiceSheet(serviceName);
+    }, 450);
+  }
+
+  function cancelTileLongPress() {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+  }
+
+  function handleTileClick(serviceName: string) {
+    if (longPressTriggered) {
+      longPressTriggered = false;
+      return;
+    }
+    void openService(serviceName);
+  }
+
+  async function handleRenameService(e: Event) {
+    e.preventDefault();
+    if (!sheetService || sheetBusy) return;
+    const nextName = renameValue.trim();
+    if (!nextName || nextName === sheetService) {
+      closeServiceSheet();
+      return;
+    }
+    sheetBusy = true;
+    try {
+      await api.renameService(sheetService, nextName);
+      await loadServices();
+      if (tab === "service" && currentService?.service === sheetService) {
+        currentService = await api.getServiceAccounts(nextName);
+      }
+      showToast(`Renamed to "${nextName}"`);
+      closeServiceSheet();
+    } catch (err) {
+      showToast(`Rename failed: ${err}`);
+    } finally {
+      sheetBusy = false;
+    }
+  }
+
+  async function handleDeleteService() {
+    if (!sheetService || sheetBusy) return;
+    if (!confirmDeleteService) {
+      confirmDeleteService = true;
+      return;
+    }
+    sheetBusy = true;
+    try {
+      const target = sheetService;
+      const count = await api.deleteService(target);
+      await loadServices();
+      closeServiceSheet();
+      if (tab === "service" && currentService?.service === target) {
+        await openSearchTab(false);
+      }
+      showToast(`Deleted "${target}" (${count})`);
+    } catch (err) {
+      showToast(`Delete failed: ${err}`);
+    } finally {
+      sheetBusy = false;
+    }
+  }
+
+  async function handleResetVault(factory: boolean) {
+    const step = factory ? "factory" : "clear";
+    if (confirmResetStep !== step) {
+      confirmResetStep = step;
+      return;
+    }
+    try {
+      status = await api.resetVault(factory);
+      confirmResetStep = "none";
+      services = [];
+      currentService = null;
+      expandedId = null;
+      searchQuery = "";
+      searchResults = [];
+      sessionStorage.removeItem(NAV_STORAGE_KEY);
+      if (factory) {
+        showToast("Vault completely reset");
+      } else {
+        tab = "search";
+        showToast("All accounts cleared");
+      }
+    } catch (err) {
+      showToast(`Reset failed: ${err}`);
+    }
   }
 
   async function handleSearchInput() {
@@ -297,6 +655,7 @@
     formNotes = "";
     formError = "";
     tab = "add";
+    pushNavHistory();
   }
 
   function openEditForm(acc: Account) {
@@ -309,6 +668,7 @@
     formNotes = acc.notes;
     formError = "";
     tab = "add";
+    pushNavHistory();
   }
 
   async function handleGeneratePassword() {
@@ -330,11 +690,9 @@
       try {
         const parsed = await api.parseTotpInput(rawTotp);
         if (parsed.length > 1 && !editingAccountId) {
-          // Batch Google Authenticator migration QR/URI!
           const imported = await api.importTotpEntries(rawTotp);
           showToast(`Imported ${imported} 2FA accounts`);
-          await loadServices();
-          tab = "search";
+          await openSearchTab();
           return;
         }
         totpConfig = parsed[0]?.config ?? null;
@@ -380,13 +738,24 @@
     await api.deleteAccount(editingAccountId);
     await loadServices();
     showToast("Account deleted");
-    tab = "search";
+    await openSearchTab();
   }
 
-  async function openAuditTab() {
+  async function openAuditTab(pushHistory = true) {
     tab = "audit";
     auditError = "";
+    if (pushHistory) pushNavHistory();
     auditReport = await api.runLocalAudit();
+  }
+
+  function toggleSettingsTab() {
+    confirmResetStep = "none";
+    if (tab === "settings") {
+      void openSearchTab();
+    } else {
+      tab = "settings";
+      pushNavHistory();
+    }
   }
 
   async function runHibpCheck() {
@@ -489,35 +858,46 @@
   function handleGlobalKeydown(e: KeyboardEvent) {
     if (!status?.unlocked) return;
     if (e.key === "Escape") {
-      if (tab === "service" && expandedId) {
-        expandedId = null;
-      } else if (tab !== "search") {
-        void openSearchTab();
-      }
+      void navigateBack();
     }
   }
 
   onMount(() => {
     void refreshStatus();
-    window.addEventListener("focus", () => {
-      if (status?.unlocked && tab === "search") {
+    const onFocus = () => {
+      if (!isAndroid && status?.unlocked && tab === "search") {
         void focusSearch();
       }
-    });
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("popstate", handlePopState);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
     totpTimer = setInterval(() => {
       if (tab === "service" && currentService) {
         void refreshTotpCodes();
       }
     }, 1000);
+
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("popstate", handlePopState);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   });
 
   onDestroy(() => {
     if (totpTimer) clearInterval(totpTimer);
     if (toastTimer) clearTimeout(toastTimer);
+    cancelTileLongPress();
   });
 </script>
 
-<svelte:window onkeydown={handleGlobalKeydown} />
+<svelte:window
+  onkeydown={handleGlobalKeydown}
+  ontouchstart={handleTouchStart}
+  ontouchend={handleTouchEnd}
+/>
 
 <div class="shell" class:android={isAndroid}>
   <!-- Top Header -->
@@ -530,7 +910,7 @@
         class="icon-btn"
         class:active={tab === "settings"}
         aria-label="Settings"
-        onclick={() => (tab = tab === "settings" ? "search" : "settings")}
+        onclick={toggleSettingsTab}
       >
         <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
           <path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58ZM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2Z" />
@@ -558,6 +938,7 @@
             class="field-input"
             type="password"
             placeholder="Master password"
+            autocomplete="current-password"
             bind:value={masterPassword}
           />
           {#if !status.exists}
@@ -565,6 +946,7 @@
               class="field-input"
               type="password"
               placeholder="Confirm master password"
+              autocomplete="new-password"
               bind:value={confirmPassword}
             />
           {/if}
@@ -598,7 +980,7 @@
         </form>
       </div>
     {:else if tab === "search"}
-      <!-- Screen 3: Search Hub -->
+      <!-- Search Hub -->
       <div class="panel search-panel">
         <div class="panel-header">
           <span class="panel-title">Search</span>
@@ -634,7 +1016,12 @@
           <input
             bind:this={searchInputEl}
             class="search-input"
-            type="text"
+            type="search"
+            enterkeyhint="search"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
             placeholder="Search anything"
             bind:value={searchQuery}
             oninput={handleSearchInput}
@@ -672,7 +1059,18 @@
         {:else}
           <div class="service-grid">
             {#each services as svc (svc.name)}
-              <button class="service-tile" onclick={() => openService(svc.name)}>
+              <button
+                class="service-tile"
+                onclick={() => handleTileClick(svc.name)}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  openServiceSheet(svc.name);
+                }}
+                ontouchstart={() => startTileLongPress(svc.name)}
+                ontouchend={cancelTileLongPress}
+                ontouchmove={cancelTileLongPress}
+                ontouchcancel={cancelTileLongPress}
+              >
                 <span class="tile-name">{svc.name}</span>
                 {#if svc.count > 1}
                   <span class="tile-count">{svc.count}</span>
@@ -683,17 +1081,33 @@
         {/if}
       </div>
     {:else if tab === "service" && currentService}
-      <!-- Screen 1 & 2: Service Accounts + Blur-on-Expand Focus -->
+      <!-- Service Accounts + Clean Focus Depth -->
       <div
         class="panel service-panel"
         style:background={gradientCss(currentService.gradient)}
       >
         <div class="panel-header between">
-          <button class="back-btn" onclick={openSearchTab}>←</button>
-          <span class="panel-title">{currentService.service}</span>
+          <button class="nav-pill-btn" aria-label="Back" onclick={() => navigateBack()}>
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </button>
+
+          <div class="service-header-right">
+            <span class="panel-title truncate">{currentService.service}</span>
+            <button
+              class="nav-pill-btn small"
+              aria-label="Manage service"
+              onclick={() => currentService && openServiceSheet(currentService.service)}
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                <path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25Zm17.71-10.21a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z" />
+              </svg>
+            </button>
+          </div>
         </div>
 
-        <div class="list-scroll">
+        <div class="list-scroll focus-list">
           {#each currentService.accounts as acc (acc.id)}
             {@const isExpanded = expandedId === acc.id}
             {@const isBlurred = expandedId !== null && !isExpanded}
@@ -709,8 +1123,8 @@
                   class="card-row"
                   role="button"
                   tabindex="0"
-                  onclick={() => (expandedId = acc.id)}
-                  onkeydown={(e) => e.key === "Enter" && (expandedId = acc.id)}
+                  onclick={() => expandAccount(acc.id)}
+                  onkeydown={(e) => e.key === "Enter" && expandAccount(acc.id)}
                 >
                   <div class="acc-main">
                     <div class="acc-user">{acc.username || "(no login)"}</div>
@@ -738,7 +1152,7 @@
                       class:copied={copiedKey === `${acc.id}:user`}
                       onclick={() => copyField(`${acc.id}:user`, acc.username, "Login")}
                     >
-                      <span class="acc-user">{acc.username || "(no login)"}</span>
+                      <span class="acc-user wrap">{acc.username || "(no login)"}</span>
                       <span class="acc-date">
                         {copiedKey === `${acc.id}:user`
                           ? "Copied"
@@ -821,19 +1235,23 @@
       <!-- Add / Edit Account -->
       <div class="panel form-panel">
         <div class="panel-header between">
-          <button class="back-btn" onclick={openSearchTab}>←</button>
+          <button class="nav-pill-btn" aria-label="Back" onclick={() => navigateBack()}>
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </button>
           <span class="panel-title">{editingAccountId ? "Edit Account" : "New Account"}</span>
         </div>
 
         <form class="form-scroll" onsubmit={handleSaveAccount}>
           <label class="form-group">
             <span>Service</span>
-            <input class="field-input" placeholder="Steam, Google, Figma..." bind:value={formService} />
+            <input class="field-input" autocomplete="off" placeholder="Steam, Google, Figma..." bind:value={formService} />
           </label>
 
           <label class="form-group">
             <span>Email / Login</span>
-            <input class="field-input" placeholder="example@gmail.com" bind:value={formUsername} />
+            <input class="field-input" autocomplete="off" autocapitalize="off" placeholder="example@gmail.com" bind:value={formUsername} />
           </label>
 
           <div class="form-group">
@@ -842,6 +1260,10 @@
               <input
                 class="field-input"
                 type={formShowPassword ? "text" : "password"}
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
                 placeholder="Password"
                 bind:value={formPassword}
               />
@@ -862,6 +1284,10 @@
             <span>2FA Secret or Google Auth URI (optional)</span>
             <input
               class="field-input"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
               placeholder="Base32 key, otpauth:// or otpauth-migration://"
               bind:value={formTotpInput}
             />
@@ -958,14 +1384,67 @@
         </div>
       </div>
     {:else if tab === "settings"}
-      <!-- Settings: QR Wi-Fi Sync + Export/Import + Lock -->
+      <!-- Settings: Security, Biometrics, QR Wi-Fi Sync, Export/Import, Danger Zone -->
       <div class="panel settings-panel">
         <div class="panel-header between">
-          <button class="back-btn" onclick={openSearchTab}>←</button>
+          <button class="nav-pill-btn" aria-label="Back" onclick={() => navigateBack()}>
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </button>
           <span class="panel-title">Settings</span>
         </div>
 
         <div class="list-scroll">
+          <section class="settings-card">
+            <h3>Auto-Lock Grace Period</h3>
+            <p class="hint-text">
+              Stay unlocked when switching apps briefly. Lock automatically after being in background for:
+            </p>
+            <div class="chip-row">
+              {#each AUTOLOCK_OPTIONS as opt (opt.value)}
+                <button
+                  type="button"
+                  class="chip-btn"
+                  class:selected={autoLockMinutes === opt.value}
+                  onclick={() => setAutoLockSetting(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              {/each}
+            </div>
+          </section>
+
+          {#if biometricAvailable}
+            <section class="settings-card">
+              <h3>Fingerprint Unlock</h3>
+              <p class="hint-text">
+                {status.biometric_enrolled
+                  ? "Fingerprint unlock is active. Passy will prompt for your fingerprint instead of the master password."
+                  : "Use your device fingerprint to unlock Passy quickly without typing your master password."}
+              </p>
+              {#if status.biometric_enrolled}
+                <button
+                  class="mini-btn full"
+                  type="button"
+                  onclick={handleDisableBiometric}
+                  disabled={biometricBusy}
+                >
+                  Disable Fingerprint Unlock
+                </button>
+              {:else}
+                <button
+                  class="primary-btn"
+                  type="button"
+                  onclick={handleEnableBiometric}
+                  disabled={biometricBusy}
+                >
+                  Enable Fingerprint Unlock
+                </button>
+              {/if}
+            </section>
+          {/if}
+
           <section class="settings-card">
             <h3>QR + Local Wi-Fi Sync</h3>
             <p class="hint-text">
@@ -981,7 +1460,7 @@
               <button class="mini-btn full" onclick={stopSyncSend}>Stop Sync Server</button>
             {/if}
 
-            <div class="input-with-action" style="margin-top: 10px;">
+            <div class="input-with-action" style="margin-top: 8px;">
               <input
                 class="field-input"
                 placeholder="Paste passy-sync:// URI"
@@ -1021,56 +1500,41 @@
             {/if}
           </section>
 
-          {#if biometricAvailable}
-            <section class="settings-card">
-              <h3>Fingerprint Unlock</h3>
-              <p class="hint-text">
-                {status.biometric_enrolled
-                  ? "Fingerprint unlock is active. Passy will prompt for your fingerprint instead of the master password."
-                  : "Use your device fingerprint to unlock Passy quickly without typing your master password."}
-              </p>
-              {#if status.biometric_enrolled}
-                <button
-                  class="mini-btn full"
-                  type="button"
-                  onclick={handleDisableBiometric}
-                  disabled={biometricBusy}
-                >
-                  Disable Fingerprint Unlock
-                </button>
-              {:else}
-                <button
-                  class="primary-btn"
-                  type="button"
-                  onclick={handleEnableBiometric}
-                  disabled={biometricBusy}
-                >
-                  Enable Fingerprint Unlock
-                </button>
-              {/if}
-            </section>
-          {/if}
-
           <section class="settings-card">
-            <div class="meta-row">
-              <span>Quick Hotkey (Windows)</span>
-              <strong>{status.hotkey}</strong>
-            </div>
-            <button class="danger-btn" onclick={handleLock}>Lock Vault</button>
+            {#if !isAndroid}
+              <div class="meta-row">
+                <span>Quick Hotkey (Windows)</span>
+                <strong>{status.hotkey}</strong>
+              </div>
+            {/if}
+            <button class="mini-btn full" onclick={handleLock}>Lock Vault Now</button>
+          </section>
+
+          <section class="settings-card danger-zone">
+            <h3>Danger Zone</h3>
+            <p class="hint-text">
+              Clear all saved accounts or completely wipe the vault file and start fresh.
+            </p>
+            <button class="danger-btn" onclick={() => handleResetVault(false)}>
+              {confirmResetStep === "clear" ? "Tap again to clear ALL accounts" : "Clear All Accounts"}
+            </button>
+            <button class="danger-btn solid" onclick={() => handleResetVault(true)}>
+              {confirmResetStep === "factory" ? "Tap again to DELETE entire vault" : "Reset Everything (Delete Vault)"}
+            </button>
           </section>
         </div>
       </div>
     {/if}
   </main>
 
-  <!-- Bottom Navigation Bar (matches Figma: Search, +, Book) -->
+  <!-- Bottom Navigation Bar -->
   {#if status?.unlocked}
     <nav class="bottom-nav">
       <button
         class="nav-btn"
         class:active={tab === "search" || tab === "service"}
         aria-label="Search"
-        onclick={openSearchTab}
+        onclick={() => openSearchTab()}
       >
         <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.4">
           <circle cx="11" cy="11" r="7" />
@@ -1093,13 +1557,59 @@
         class="nav-btn"
         class:active={tab === "audit"}
         aria-label="Security audit"
-        onclick={openAuditTab}
+        onclick={() => openAuditTab()}
       >
         <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
           <path d="M21 5c-1.11-.35-2.33-.5-3.5-.5-1.95 0-4.05.4-5.5 1.5-1.45-1.1-3.55-1.5-5.5-1.5S2.45 4.9 1 6v14.65c0 .25.25.5.5.5.1 0 .15-.05.25-.05C3.1 20.45 5.05 20 6.5 20c1.95 0 4.05.4 5.5 1.5 1.35-.85 3.8-1.5 5.5-1.5 1.65 0 3.35.3 4.75 1.05.1.05.15.05.25.05.25 0 .5-.25.5-.5V6c-.6-.45-1.25-.75-2-1Zm0 13.5c-1.1-.35-2.3-.5-3.5-.5-1.7 0-4.15.65-5.5 1.5V8c1.35-.85 3.8-1.5 5.5-1.5 1.2 0 2.4.15 3.5.5v11.5Z" />
         </svg>
       </button>
     </nav>
+  {/if}
+
+  <!-- Bottom Sheet: Rename or Delete Service Cell -->
+  {#if sheetService}
+    <div
+      class="sheet-backdrop"
+      role="button"
+      tabindex="0"
+      onclick={closeServiceSheet}
+      onkeydown={(e) => e.key === "Escape" && closeServiceSheet()}
+    >
+      <div
+        class="sheet-card"
+        role="dialog"
+        aria-modal="true"
+        tabindex="-1"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => e.stopPropagation()}
+      >
+        <div class="sheet-handle"></div>
+        <h3 class="sheet-title">Edit "{sheetService}"</h3>
+        <form class="sheet-form" onsubmit={handleRenameService}>
+          <input
+            class="field-input"
+            placeholder="Service name"
+            bind:value={renameValue}
+          />
+          <button class="primary-btn" type="submit" disabled={sheetBusy}>
+            Rename Service
+          </button>
+        </form>
+        <button
+          class="danger-btn"
+          type="button"
+          onclick={handleDeleteService}
+          disabled={sheetBusy}
+        >
+          {confirmDeleteService
+            ? `Tap again to delete "${sheetService}" & all its accounts`
+            : `Delete "${sheetService}"`}
+        </button>
+        <button class="mini-btn full" type="button" onclick={closeServiceSheet}>
+          Cancel
+        </button>
+      </div>
+    </div>
   {/if}
 
   {#if toastMessage}
@@ -1118,16 +1628,16 @@
   }
 
   .shell.android {
-    padding-top: max(env(safe-area-inset-top, 0px), 40px);
-    padding-bottom: max(env(safe-area-inset-bottom, 0px), 18px);
+    padding-top: max(env(safe-area-inset-top, 0px), 38px);
+    padding-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
   }
 
   .topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 2px 8px;
-    min-height: 36px;
+    padding: 2px 6px;
+    min-height: 40px;
   }
 
   .brand {
@@ -1135,19 +1645,23 @@
     font-weight: 600;
     letter-spacing: -0.02em;
     color: var(--text-primary);
+    padding: 4px 2px;
   }
 
   .icon-btn {
     color: var(--text-primary);
     opacity: 0.85;
-    padding: 6px;
-    border-radius: 10px;
-    transition: opacity 0.15s, transform 0.15s;
+    width: 38px;
+    height: 38px;
+    display: grid;
+    place-items: center;
+    border-radius: 12px;
+    transition: opacity 0.15s, background 0.15s;
   }
   .icon-btn:hover,
   .icon-btn.active {
     opacity: 1;
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.09);
   }
 
   .stage {
@@ -1164,56 +1678,101 @@
   .panel {
     flex: 1;
     min-height: 0;
+    min-width: 0;
     border-radius: var(--radius-panel);
-    padding: 14px 12px;
+    padding: 16px 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
     overflow: hidden;
-    background: linear-gradient(160deg, #272834 0%, #191a22 55%, #121318 100%);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    background:
+      radial-gradient(120% 80% at 12% 0%, rgba(96, 108, 178, 0.28) 0%, transparent 60%),
+      radial-gradient(100% 80% at 92% 100%, rgba(56, 108, 128, 0.24) 0%, transparent 60%),
+      linear-gradient(165deg, #1b1d28 0%, #101117 100%);
   }
 
   .search-panel {
-    background: linear-gradient(170deg, #b86c6c 0%, #7d8997 52%, #6da89b 100%);
+    background:
+      radial-gradient(115% 75% at 8% 0%, rgba(186, 86, 108, 0.42) 0%, transparent 58%),
+      radial-gradient(120% 85% at 94% 96%, rgba(52, 138, 132, 0.44) 0%, transparent 62%),
+      linear-gradient(168deg, #211a26 0%, #141922 52%, #11181c 100%);
   }
 
   .auth-panel {
-    background: linear-gradient(160deg, #5e66a8 0%, #2a2c3d 55%, #16161c 100%);
+    background:
+      radial-gradient(125% 80% at 15% 0%, rgba(92, 104, 204, 0.44) 0%, transparent 60%),
+      radial-gradient(110% 80% at 90% 100%, rgba(124, 72, 152, 0.32) 0%, transparent 60%),
+      linear-gradient(165deg, #1c1e30 0%, #11121a 100%);
   }
 
   .audit-panel {
-    background: linear-gradient(165deg, #3e6b78 0%, #263140 55%, #14161d 100%);
+    background:
+      radial-gradient(120% 80% at 14% 0%, rgba(52, 128, 148, 0.42) 0%, transparent 60%),
+      radial-gradient(110% 80% at 92% 100%, rgba(62, 84, 148, 0.34) 0%, transparent 62%),
+      linear-gradient(165deg, #16222c 0%, #10131b 100%);
   }
 
   .panel-header {
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    padding: 0 4px;
+    gap: 10px;
+    min-height: 36px;
+    padding: 0 2px;
   }
   .panel-header.between {
     justify-content: space-between;
   }
 
-  .panel-title {
-    font-size: 18px;
-    font-weight: 500;
-    color: #ffffff;
-    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.25);
+  .service-header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
   }
 
-  .back-btn {
+  .panel-title {
     font-size: 18px;
-    color: #fff;
-    padding: 4px 10px;
-    border-radius: 10px;
-    background: rgba(0, 0, 0, 0.25);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: #ffffff;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  }
+  .panel-title.truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .nav-pill-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    color: #ffffff;
+    background: rgba(10, 11, 16, 0.42);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    transition: background 0.15s, transform 0.12s;
+  }
+  .nav-pill-btn.small {
+    width: 32px;
+    height: 32px;
+  }
+  .nav-pill-btn:active {
+    transform: scale(0.93);
+    background: rgba(10, 11, 16, 0.64);
   }
 
   .search-box {
     display: flex;
     align-items: center;
     background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
     border-radius: 16px;
     padding: 6px 8px 6px 14px;
     gap: 8px;
@@ -1221,6 +1780,7 @@
 
   .search-input {
     flex: 1;
+    min-width: 0;
     background: transparent;
     border: none;
     outline: none;
@@ -1234,42 +1794,64 @@
   .search-pill {
     display: grid;
     place-items: center;
-    width: 44px;
+    width: 42px;
     height: 30px;
     border-radius: 12px;
     background: rgba(255, 255, 255, 0.08);
     color: var(--text-primary);
+    flex-shrink: 0;
   }
 
   .service-grid {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
     align-content: start;
+    padding-bottom: 6px;
   }
 
   .service-tile {
-    height: 82px;
+    min-width: 0;
+    width: 100%;
+    min-height: 84px;
+    padding: 12px 10px;
     border-radius: var(--radius-card);
     background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
     color: var(--text-primary);
-    font-size: 17px;
-    font-weight: 500;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 4px;
-    position: relative;
-    transition: transform 0.12s ease, background 0.12s ease;
+    overflow: hidden;
+    transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
   }
   .service-tile:hover {
     background: var(--bg-card-hover);
+    border-color: var(--border-strong);
   }
   .service-tile:active {
     transform: scale(0.97);
+  }
+
+  .tile-name {
+    width: 100%;
+    text-align: center;
+    font-size: 15px;
+    font-weight: 500;
+    line-height: 1.25;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .tile-count {
@@ -1282,22 +1864,42 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding-right: 2px;
+    padding: 2px 2px 10px;
+    overscroll-behavior: contain;
+  }
+
+  .focus-list {
+    padding: 6px 4px 16px;
   }
 
   .account-card {
-    background: rgba(20, 20, 23, 0.94);
+    background: rgba(15, 16, 22, 0.88);
+    border: 1px solid var(--border-subtle);
     border-radius: var(--radius-card);
     padding: 14px 16px;
-    transition: filter 0.2s ease, opacity 0.2s ease, transform 0.15s ease;
+    transition:
+      filter 0.22s ease,
+      opacity 0.22s ease,
+      transform 0.22s ease,
+      box-shadow 0.22s ease,
+      border-color 0.22s ease;
+  }
+
+  .account-card.expanded {
+    background: rgba(16, 17, 23, 0.96);
+    border-color: rgba(255, 255, 255, 0.18);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.42);
+    transform: scale(1.006);
   }
 
   .account-card.blurred {
-    filter: blur(5px);
-    opacity: 0.6;
+    filter: blur(2.2px);
+    opacity: 0.42;
+    transform: scale(0.985);
   }
 
   .account-card.compact {
@@ -1306,6 +1908,7 @@
     justify-content: space-between;
     text-align: left;
     width: 100%;
+    gap: 10px;
   }
 
   .card-row {
@@ -1314,6 +1917,7 @@
     justify-content: space-between;
     gap: 10px;
     cursor: pointer;
+    min-height: 36px;
   }
 
   .acc-main {
@@ -1321,11 +1925,15 @@
     flex-direction: column;
     gap: 3px;
     min-width: 0;
+    flex: 1;
   }
 
   .acc-service-tag {
     font-size: 12px;
     color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .acc-user {
@@ -1336,16 +1944,24 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .acc-user.wrap {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 
   .acc-date {
     font-size: 11px;
     color: var(--text-muted);
+    flex-shrink: 0;
   }
 
   .edit-icon {
     color: var(--text-secondary);
-    padding: 6px;
-    border-radius: 8px;
+    width: 34px;
+    height: 34px;
+    display: grid;
+    place-items: center;
+    border-radius: 10px;
     flex-shrink: 0;
   }
   .edit-icon:hover {
@@ -1368,21 +1984,22 @@
 
   .tap-field {
     flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     gap: 3px;
     text-align: left;
-    padding: 6px 8px;
+    padding: 8px 10px;
     margin: -6px -8px;
-    border-radius: 10px;
+    border-radius: 12px;
     transition: background 0.15s ease;
   }
   .tap-field:hover {
     background: rgba(255, 255, 255, 0.05);
   }
   .tap-field.copied {
-    background: rgba(103, 197, 135, 0.16);
+    background: rgba(100, 204, 138, 0.18);
   }
 
   .field-label {
@@ -1443,13 +2060,19 @@
     color: var(--text-secondary);
     line-height: 1.4;
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .collapse-btn {
     align-self: flex-end;
     font-size: 12px;
     color: var(--text-muted);
-    padding: 4px 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+  }
+  .collapse-btn:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.06);
   }
 
   .auth-form,
@@ -1478,10 +2101,11 @@
 
   .field-input {
     width: 100%;
-    background: var(--bg-card);
+    min-width: 0;
+    background: var(--bg-card-solid);
     border: 1px solid var(--border-subtle);
     border-radius: 12px;
-    padding: 11px 13px;
+    padding: 12px 13px;
     font-size: 14px;
     outline: none;
   }
@@ -1499,12 +2123,17 @@
 
   .primary-btn {
     width: 100%;
+    min-height: 44px;
     padding: 12px;
     border-radius: 14px;
     background: #ffffff;
     color: #0b0b0d;
     font-weight: 600;
     font-size: 14px;
+    transition: opacity 0.15s, transform 0.1s;
+  }
+  .primary-btn:active {
+    transform: scale(0.985);
   }
   .primary-btn:disabled {
     opacity: 0.6;
@@ -1512,15 +2141,22 @@
 
   .danger-btn {
     width: 100%;
+    min-height: 44px;
     padding: 11px;
     border-radius: 14px;
-    background: rgba(240, 106, 106, 0.16);
+    background: rgba(242, 109, 109, 0.16);
+    border: 1px solid rgba(242, 109, 109, 0.25);
     color: var(--danger);
     font-weight: 500;
     font-size: 14px;
   }
+  .danger-btn.solid {
+    background: rgba(242, 109, 109, 0.26);
+    color: #ff9c9c;
+  }
 
   .mini-btn {
+    min-height: 40px;
     padding: 8px 12px;
     border-radius: 10px;
     background: rgba(255, 255, 255, 0.1);
@@ -1531,11 +2167,36 @@
   .mini-btn.full {
     width: 100%;
   }
+  .mini-btn.accent {
+    background: #ffffff;
+    color: #111114;
+    font-weight: 600;
+  }
 
   .btn-row {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 8px;
+  }
+
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .chip-btn {
+    padding: 7px 11px;
+    border-radius: 10px;
+    font-size: 12px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+    border: 1px solid transparent;
+  }
+  .chip-btn.selected {
+    background: #ffffff;
+    color: #0b0b0d;
+    font-weight: 600;
   }
 
   .error-text {
@@ -1551,7 +2212,7 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    width: 80%;
+    width: 82%;
   }
 
   .audit-stats {
@@ -1562,6 +2223,7 @@
 
   .stat-pill {
     background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
     border-radius: 14px;
     padding: 10px 6px;
     display: flex;
@@ -1599,21 +2261,26 @@
     border-radius: 8px;
   }
   .badge.danger {
-    background: rgba(240, 106, 106, 0.2);
+    background: rgba(242, 109, 109, 0.2);
     color: var(--danger);
   }
   .badge.warn {
-    background: rgba(232, 176, 92, 0.2);
+    background: rgba(235, 181, 94, 0.2);
     color: var(--warn);
   }
 
   .settings-card {
     background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
     border-radius: var(--radius-card);
     padding: 14px;
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .settings-card.danger-zone {
+    border-color: rgba(242, 109, 109, 0.22);
   }
 
   .settings-card h3 {
@@ -1651,6 +2318,7 @@
   .nav-btn {
     display: grid;
     place-items: center;
+    min-height: 44px;
     padding: 10px;
     color: var(--text-muted);
     border-radius: 14px;
@@ -1661,19 +2329,71 @@
     color: #ffffff;
   }
 
+  .sheet-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.62);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding: 12px;
+    z-index: 50;
+  }
+
+  .sheet-card {
+    width: 100%;
+    max-width: 420px;
+    background: #15161e;
+    border: 1px solid var(--border-strong);
+    border-radius: 22px;
+    padding: 12px 16px max(env(safe-area-inset-bottom, 0px), 16px);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.55);
+  }
+
+  .sheet-handle {
+    width: 38px;
+    height: 4px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.22);
+    align-self: center;
+    margin-bottom: 2px;
+  }
+
+  .sheet-title {
+    font-size: 16px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sheet-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
   .toast {
     position: fixed;
-    bottom: 72px;
+    bottom: 76px;
     left: 50%;
     transform: translateX(-50%);
-    background: rgba(20, 20, 24, 0.96);
-    border: 1px solid var(--border-subtle);
+    max-width: calc(100% - 32px);
+    text-align: center;
+    background: rgba(18, 19, 25, 0.96);
+    border: 1px solid var(--border-strong);
     color: #fff;
-    padding: 8px 14px;
+    padding: 9px 16px;
     border-radius: 99px;
     font-size: 13px;
     pointer-events: none;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    z-index: 60;
   }
 
   .biometric-btn {
@@ -1682,6 +2402,7 @@
     justify-content: center;
     gap: 8px;
     width: 100%;
+    min-height: 44px;
     padding: 12px 14px;
     border-radius: 14px;
     background: rgba(255, 255, 255, 0.1);
@@ -1699,7 +2420,7 @@
   }
 
   .biometric-banner {
-    background: rgba(14, 14, 18, 0.78);
+    background: rgba(14, 15, 20, 0.8);
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 16px;
     padding: 12px;
@@ -1722,11 +2443,5 @@
   .banner-actions {
     display: flex;
     gap: 8px;
-  }
-
-  .mini-btn.accent {
-    background: #ffffff;
-    color: #111114;
-    font-weight: 600;
   }
 </style>

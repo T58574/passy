@@ -4,6 +4,8 @@
   "windows": ["main"],
   "platforms": ["android", "iOS"],
   "permissions": [
-    "biometric:default"
+    "biometric:default",
+    "biometric:allow-biometric-cipher",
+    "barcode-scanner:default"
   ]
 }
