@@ -11,6 +11,7 @@
     "win:build": "npm --prefix apps/passy-app run tauri -- build",
     "android:init": "npm --prefix apps/passy-app run tauri -- android init",
     "android:dev": "npm --prefix apps/passy-app run tauri -- android dev",
-    "android:build": "npm --prefix apps/passy-app run tauri -- android build --apk"
+    "android:build": "node scripts/android-release.mjs",
+    "android:install": "node scripts/android-release.mjs --install"
   }
 }
