@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import {
     biometricCipher,
     checkStatus as checkBiometricStatus,
@@ -16,6 +17,7 @@
     formatTotpCode,
     gradientCss,
     type Account,
+    type MergeReport,
     type SecurityAuditReport,
     type ServiceSummary,
     type ServiceView,
@@ -24,6 +26,13 @@
     type TotpConfig,
     type VaultStatus,
   } from "./lib/api";
+  import {
+    dict,
+    loadInitialLang,
+    saveLang,
+    type DictKey,
+    type Lang,
+  } from "./lib/i18n";
 
   type Tab = "search" | "service" | "totp" | "add" | "audit" | "settings";
   type NavState = {
@@ -95,6 +104,7 @@
 
   // Settings / Sync / Transfer / Reset
   let syncSession = $state<SyncSessionInfo | null>(null);
+  let syncMode = $state<"send" | "receive" | null>(null);
   let syncUriInput = $state("");
   let syncStatus = $state("");
   let transferPassword = $state("");
@@ -102,6 +112,16 @@
   let transferStatus = $state("");
   let autoLockMinutes = $state<number>(5);
   let confirmResetStep = $state<"none" | "clear" | "factory">("none");
+  let lang = $state<Lang>(loadInitialLang());
+
+  function t(key: DictKey): string {
+    return dict[lang][key];
+  }
+
+  function setLang(next: Lang) {
+    lang = next;
+    saveLang(next);
+  }
 
   let totpTimer: ReturnType<typeof setInterval> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -786,8 +806,7 @@
   async function handleScanSyncQr() {
     const content = await scanQrCode();
     if (!content) return;
-    syncUriInput = content;
-    await handleSyncReceive();
+    await handleSyncUri(content);
   }
 
   async function handleScanAccountTotpQr() {
@@ -937,7 +956,19 @@
     syncStatus = "";
     try {
       syncSession = await api.startWifiSync(120);
-      syncStatus = `Listening on ${syncSession.ip}:${syncSession.port} (120s)`;
+      syncMode = "send";
+      syncStatus = t("syncHintPcSend");
+    } catch (err) {
+      syncStatus = `Sync error: ${err}`;
+    }
+  }
+
+  async function startSyncReceiveServer() {
+    syncStatus = "";
+    try {
+      syncSession = await api.startWifiReceive(120);
+      syncMode = "receive";
+      syncStatus = t("syncHintPcReceive");
     } catch (err) {
       syncStatus = `Sync error: ${err}`;
     }
@@ -946,21 +977,36 @@
   async function stopSyncSend() {
     await api.stopWifiSync();
     syncSession = null;
+    syncMode = null;
     syncStatus = "";
+  }
+
+  async function handleSyncUri(uri: string) {
+    const trimmed = uri.trim();
+    if (!trimmed) return;
+    syncStatus = "Syncing...";
+    try {
+      if (trimmed.startsWith("passy-push://")) {
+        await api.pushWifiSync(trimmed);
+        syncUriInput = "";
+        syncStatus = t("syncSentToPc");
+        showToast(syncStatus);
+      } else {
+        const report = await api.receiveWifiSync(trimmed);
+        syncUriInput = "";
+        await loadServices();
+        totpAccounts = await api.listTotpAccounts();
+        syncStatus = `Synced: +${report.added} added, ${report.updated} updated`;
+        showToast(syncStatus);
+      }
+    } catch (err) {
+      syncStatus = `Sync failed: ${err}`;
+    }
   }
 
   async function handleSyncReceive() {
     if (!syncUriInput.trim()) return;
-    syncStatus = "Syncing...";
-    try {
-      const report = await api.receiveWifiSync(syncUriInput.trim());
-      syncUriInput = "";
-      await loadServices();
-      syncStatus = `Synced: +${report.added} added, ${report.updated} updated`;
-      showToast(syncStatus);
-    } catch (err) {
-      syncStatus = `Sync failed: ${err}`;
-    }
+    await handleSyncUri(syncUriInput);
   }
 
   async function handleExportEncrypted() {
@@ -1035,6 +1081,25 @@
     window.addEventListener("popstate", handlePopState);
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
+    let unlistenSyncOk: UnlistenFn | null = null;
+    let unlistenSyncErr: UnlistenFn | null = null;
+    void listen<MergeReport>("wifi-sync-received", async (event) => {
+      syncSession = null;
+      syncMode = null;
+      const r = event.payload;
+      await loadServices();
+      totpAccounts = await api.listTotpAccounts();
+      syncStatus = `Synced: +${r.added} / ${r.updated}`;
+      showToast(syncStatus);
+    }).then((fn) => (unlistenSyncOk = fn));
+
+    void listen<string>("wifi-sync-error", (event) => {
+      syncSession = null;
+      syncMode = null;
+      syncStatus = `Sync failed: ${event.payload}`;
+      showToast(syncStatus);
+    }).then((fn) => (unlistenSyncErr = fn));
+
     totpTimer = setInterval(() => {
       if (tab === "totp" || (tab === "service" && currentService)) {
         void refreshTotpCodes();
@@ -1045,6 +1110,8 @@
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("popstate", handlePopState);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+      unlistenSyncOk?.();
+      unlistenSyncErr?.();
     };
   });
 
@@ -1084,22 +1151,20 @@
   <!-- Main Content -->
   <main class="stage">
     {#if !status}
-      <div class="center-panel">Loading vault...</div>
+      <div class="center-panel">{t("loadingVault")}</div>
     {:else if !status.unlocked}
       <div class="panel auth-panel">
         <div class="panel-header">
-          <span class="panel-title">{status.exists ? "Unlock" : "Create Vault"}</span>
+          <span class="panel-title">{status.exists ? t("unlock") : t("createVault")}</span>
         </div>
         <form class="auth-form" onsubmit={handleAuthSubmit}>
           <p class="auth-sub">
-            {status.exists
-              ? "Enter your master password to decrypt Passy."
-              : "Set a master password. All accounts are encrypted locally with Argon2id + XChaCha20-Poly1305."}
+            {status.exists ? t("unlockSub") : t("createSub")}
           </p>
           <input
             class="field-input"
             type="password"
-            placeholder="Master password"
+            placeholder={t("masterPassword")}
             autocomplete="current-password"
             bind:value={masterPassword}
           />
@@ -1107,7 +1172,7 @@
             <input
               class="field-input"
               type="password"
-              placeholder="Confirm master password"
+              placeholder={t("confirmMasterPassword")}
               autocomplete="new-password"
               bind:value={confirmPassword}
             />
@@ -1116,7 +1181,7 @@
             <div class="error-text">{authError}</div>
           {/if}
           <button class="primary-btn" type="submit" disabled={loading}>
-            {loading ? "Decrypting..." : status.exists ? "Unlock Vault" : "Create Vault"}
+            {loading ? t("decrypting") : status.exists ? t("unlockVault") : t("createVault")}
           </button>
           {#if status.exists && biometricAvailable && status.biometric_enrolled}
             <button
@@ -1136,7 +1201,7 @@
                 <path d="M8.65 22c.21-.66.45-1.32.57-2" />
                 <path d="M9 6.8a6 6 0 0 1 9 5.2v2" />
               </svg>
-              <span>{biometricBusy ? "Waiting for fingerprint..." : "Unlock with Fingerprint"}</span>
+              <span>{biometricBusy ? t("waitingFingerprint") : t("unlockFingerprint")}</span>
             </button>
           {/if}
         </form>
@@ -1145,14 +1210,14 @@
       <!-- Search Hub -->
       <div class="panel search-panel">
         <div class="panel-header">
-          <span class="panel-title">Search</span>
+          <span class="panel-title">{t("search")}</span>
         </div>
 
         {#if biometricAvailable && !status.biometric_enrolled && !biometricPromptDismissed}
           <div class="biometric-banner">
             <div class="banner-copy">
-              <strong>Enable Fingerprint Unlock?</strong>
-              <span>Use your fingerprint instead of typing the master password next time.</span>
+              <strong>{t("enableFpTitle")}</strong>
+              <span>{t("enableFpSub")}</span>
             </div>
             <div class="banner-actions">
               <button
@@ -1161,14 +1226,14 @@
                 onclick={handleEnableBiometric}
                 disabled={biometricBusy}
               >
-                Enable
+                {t("enable")}
               </button>
               <button
                 class="mini-btn"
                 type="button"
                 onclick={() => (biometricPromptDismissed = true)}
               >
-                Not now
+                {t("notNow")}
               </button>
             </div>
           </div>
@@ -1184,7 +1249,7 @@
             autocorrect="off"
             autocapitalize="off"
             spellcheck="false"
-            placeholder="Search anything"
+            placeholder={t("searchPlaceholder")}
             bind:value={searchQuery}
             oninput={handleSearchInput}
             onkeydown={handleSearchKeydown}
@@ -1200,13 +1265,13 @@
         {#if searchQuery.trim()}
           <div class="list-scroll">
             {#if searchResults.length === 0}
-              <div class="empty-hint">No matching accounts</div>
+              <div class="empty-hint">{t("noMatchingAccounts")}</div>
             {:else}
               {#each searchResults as acc (acc.id)}
                 <button class="account-card compact" onclick={() => openService(acc.service, acc.id)}>
                   <div class="acc-main">
                     <div class="acc-service-tag">{acc.service}</div>
-                    <div class="acc-user">{acc.username || "No username"}</div>
+                    <div class="acc-user">{acc.username || t("noUsername")}</div>
                   </div>
                   <span class="acc-date">{formatDate(acc.updated_at)}</span>
                 </button>
@@ -1215,8 +1280,8 @@
           </div>
         {:else if services.length === 0}
           <div class="empty-state">
-            <p>Your vault is empty.</p>
-            <button class="primary-btn" onclick={() => openAddForm()}>Add first account</button>
+            <p>{t("vaultEmpty")}</p>
+            <button class="primary-btn" onclick={() => openAddForm()}>{t("addFirstAccount")}</button>
           </div>
         {:else}
           <div class="service-grid">
@@ -1397,7 +1462,7 @@
       <!-- Dedicated 2FA / Google Authenticator Page -->
       <div class="panel totp-panel">
         <div class="panel-header between">
-          <span class="panel-title">2FA Codes</span>
+          <span class="panel-title">{t("totpTitle")}</span>
           <div class="totp-header-actions">
             {#if isAndroid}
               <button
@@ -1406,7 +1471,7 @@
                 onclick={handleScanGoogleAuthQr}
                 disabled={scanningQr}
               >
-                {scanningQr ? "Scanning..." : "Scan QR"}
+                {scanningQr ? t("scanning") : t("scanQr")}
               </button>
             {/if}
             <button
@@ -1414,35 +1479,33 @@
               type="button"
               onclick={() => (showAddTotpPanel = !showAddTotpPanel)}
             >
-              {showAddTotpPanel ? "Close" : "+ Add"}
+              {showAddTotpPanel ? t("close") : t("addShort")}
             </button>
           </div>
         </div>
 
         {#if showAddTotpPanel}
           <form class="settings-card" onsubmit={handleAddTotpSubmit}>
-            <p class="hint-text">
-              Paste a Google Authenticator export URI (<code>otpauth-migration://</code>), standard <code>otpauth://</code>, or enter a Base32 key manually.
-            </p>
+            <p class="hint-text">{t("totpPasteHint")}</p>
             <input
               class="field-input"
               autocomplete="off"
               autocorrect="off"
               autocapitalize="off"
               spellcheck="false"
-              placeholder="otpauth-migration://, otpauth:// or Base32 secret"
+              placeholder={t("totpInputPlaceholder")}
               bind:value={newTotpInput}
             />
             {#if newTotpInput.trim() && !newTotpInput.trim().startsWith("otpauth")}
               <div class="btn-row">
                 <input
                   class="field-input"
-                  placeholder="Service (e.g. Steam)"
+                  placeholder={t("servicePlaceholder")}
                   bind:value={newTotpService}
                 />
                 <input
                   class="field-input"
-                  placeholder="Account / email"
+                  placeholder={t("accountPlaceholder")}
                   bind:value={newTotpUsername}
                 />
               </div>
@@ -1450,7 +1513,7 @@
             {#if totpFormError}
               <div class="error-text">{totpFormError}</div>
             {/if}
-            <button class="primary-btn" type="submit">Import / Add 2FA</button>
+            <button class="primary-btn" type="submit">{t("importAdd2fa")}</button>
           </form>
         {/if}
 
@@ -1459,7 +1522,7 @@
             <input
               class="search-input"
               type="search"
-              placeholder="Filter 2FA codes"
+              placeholder={t("filter2fa")}
               bind:value={totpSearch}
             />
           </div>
@@ -1468,19 +1531,19 @@
         <div class="list-scroll">
           {#if totpAccounts.length === 0}
             <div class="empty-state">
-              <p>No 2FA codes yet.</p>
+              <p>{t("no2faYet")}</p>
               {#if isAndroid}
                 <button class="primary-btn" onclick={handleScanGoogleAuthQr}>
-                  Scan Google Auth QR
+                  {t("scanGoogleAuthQr")}
                 </button>
               {:else}
                 <button class="primary-btn" onclick={() => (showAddTotpPanel = true)}>
-                  Add or Import 2FA
+                  {t("addOrImport2fa")}
                 </button>
               {/if}
             </div>
           {:else if filteredTotpAccounts.length === 0}
-            <div class="empty-hint">No matching 2FA codes</div>
+            <div class="empty-hint">{t("noMatching2fa")}</div>
           {:else}
             {#each filteredTotpAccounts as acc (acc.id)}
               {@const code = totpMap[acc.id]}
@@ -1499,7 +1562,7 @@
                     </div>
                     {#if code}
                       <span class="totp-sec">
-                        {copiedKey === `tab:${acc.id}` ? "Copied" : `${code.remaining_seconds}s`}
+                        {copiedKey === `tab:${acc.id}` ? t("copied") : `${code.remaining_seconds}s`}
                       </span>
                     {/if}
                   </div>
@@ -1539,22 +1602,22 @@
               <path d="M15 18l-6-6 6-6" />
             </svg>
           </button>
-          <span class="panel-title">{editingAccountId ? "Edit Account" : "New Account"}</span>
+          <span class="panel-title">{editingAccountId ? t("editAccount") : t("newAccount")}</span>
         </div>
 
         <form class="form-scroll" onsubmit={handleSaveAccount}>
           <label class="form-group">
-            <span>Service</span>
+            <span>{t("service")}</span>
             <input class="field-input" autocomplete="off" placeholder="Steam, Google, Figma..." bind:value={formService} />
           </label>
 
           <label class="form-group">
-            <span>Email / Login</span>
+            <span>{t("emailLogin")}</span>
             <input class="field-input" autocomplete="off" autocapitalize="off" placeholder="example@gmail.com" bind:value={formUsername} />
           </label>
 
           <div class="form-group">
-            <span>Password</span>
+            <span>{t("password")}</span>
             <div class="input-with-action">
               <input
                 class="field-input"
@@ -1563,7 +1626,7 @@
                 autocorrect="off"
                 autocapitalize="off"
                 spellcheck="false"
-                placeholder="Password"
+                placeholder={t("password")}
                 bind:value={formPassword}
               />
               <button
@@ -1571,16 +1634,16 @@
                 class="mini-btn"
                 onclick={() => (formShowPassword = !formShowPassword)}
               >
-                {formShowPassword ? "Hide" : "Show"}
+                {formShowPassword ? t("hide") : t("show")}
               </button>
               <button type="button" class="mini-btn" onclick={handleGeneratePassword}>
-                Gen
+                {t("gen")}
               </button>
             </div>
           </div>
 
           <div class="form-group">
-            <span>2FA Secret or Google Auth URI (optional)</span>
+            <span>{t("totpFieldLabel")}</span>
             <div class="input-with-action">
               <input
                 class="field-input"
@@ -1588,7 +1651,7 @@
                 autocorrect="off"
                 autocapitalize="off"
                 spellcheck="false"
-                placeholder="Base32 key, otpauth:// or otpauth-migration://"
+                placeholder={t("totpInputPlaceholder")}
                 bind:value={formTotpInput}
               />
               {#if isAndroid}
@@ -1605,8 +1668,8 @@
           </div>
 
           <label class="form-group">
-            <span>Notes</span>
-            <textarea class="field-input area" rows="3" placeholder="Optional notes..." bind:value={formNotes}></textarea>
+            <span>{t("notes")}</span>
+            <textarea class="field-input area" rows="3" placeholder={t("notesPlaceholder")} bind:value={formNotes}></textarea>
           </label>
 
           {#if formError}
@@ -1614,12 +1677,12 @@
           {/if}
 
           <button class="primary-btn" type="submit">
-            {editingAccountId ? "Save Changes" : "Save Account"}
+            {editingAccountId ? t("saveChanges") : t("saveAccount")}
           </button>
 
           {#if editingAccountId}
             <button type="button" class="danger-btn" onclick={handleDeleteAccount}>
-              Delete Account
+              {t("deleteAccount")}
             </button>
           {/if}
         </form>
@@ -1628,7 +1691,7 @@
       <!-- Book Tab: Security & Password Breach Audit -->
       <div class="panel audit-panel">
         <div class="panel-header">
-          <span class="panel-title">Security Check</span>
+          <span class="panel-title">{t("securityCheck")}</span>
         </div>
 
         <div class="list-scroll">
@@ -1638,32 +1701,30 @@
                 <span class="stat-num" class:bad={auditReport.breached_count > 0}>
                   {auditReport.breached_count}
                 </span>
-                <span class="stat-lbl">Leaked</span>
+                <span class="stat-lbl">{t("leaked")}</span>
               </div>
               <div class="stat-pill">
                 <span class="stat-num" class:warn={auditReport.weak_count > 0}>
                   {auditReport.weak_count}
                 </span>
-                <span class="stat-lbl">Weak</span>
+                <span class="stat-lbl">{t("weak")}</span>
               </div>
               <div class="stat-pill">
                 <span class="stat-num" class:warn={auditReport.reused_count > 0}>
                   {auditReport.reused_count}
                 </span>
-                <span class="stat-lbl">Reused</span>
+                <span class="stat-lbl">{t("reused")}</span>
               </div>
               <div class="stat-pill">
                 <span class="stat-num">{auditReport.missing_2fa_count}</span>
-                <span class="stat-lbl">No 2FA</span>
+                <span class="stat-lbl">{t("no2fa")}</span>
               </div>
             </div>
 
             <button class="primary-btn" onclick={runHibpCheck} disabled={breachChecking}>
-              {breachChecking ? "Checking HIBP (k-Anonymity)..." : "Check Password Leaks Online"}
+              {breachChecking ? t("checkingHibp") : t("checkLeaksOnline")}
             </button>
-            <p class="hint-text">
-              Uses Have I Been Pwned k-Anonymity: only the first 5 SHA-1 characters are sent. Passwords never leave your device.
-            </p>
+            <p class="hint-text">{t("hibpHint")}</p>
 
             {#if auditError}
               <div class="error-text">{auditError}</div>
@@ -1676,17 +1737,17 @@
               >
                 <div class="acc-main">
                   <div class="acc-service-tag">{item.service}</div>
-                  <div class="acc-user">{item.username || "(no login)"}</div>
+                  <div class="acc-user">{item.username || t("noLogin")}</div>
                 </div>
                 <div class="badges">
                   {#if (item.breach_count ?? 0) > 0}
-                    <span class="badge danger">Leaked ×{item.breach_count}</span>
+                    <span class="badge danger">{t("leakedTimes")} ×{item.breach_count}</span>
                   {/if}
                   {#if item.is_reused}
-                    <span class="badge warn">Reused</span>
+                    <span class="badge warn">{t("reused")}</span>
                   {/if}
                   {#if item.is_weak}
-                    <span class="badge warn">Weak</span>
+                    <span class="badge warn">{t("weak")}</span>
                   {/if}
                 </div>
               </button>
@@ -1695,7 +1756,7 @@
         </div>
       </div>
     {:else if tab === "settings"}
-      <!-- Settings: Security, Biometrics, QR Wi-Fi Sync, Export/Import, Danger Zone -->
+      <!-- Settings: Language, Auto-Lock, Biometrics, Bidirectional Wi-Fi Sync, Export/Import, Danger Zone -->
       <div class="panel settings-panel">
         <div class="panel-header between">
           <button class="nav-pill-btn" aria-label="Back" onclick={() => navigateBack()}>
@@ -1703,15 +1764,35 @@
               <path d="M15 18l-6-6 6-6" />
             </svg>
           </button>
-          <span class="panel-title">Settings</span>
+          <span class="panel-title">{t("settings")}</span>
         </div>
 
         <div class="list-scroll">
           <section class="settings-card">
-            <h3>Auto-Lock Grace Period</h3>
-            <p class="hint-text">
-              Stay unlocked when switching apps briefly. Lock automatically after being in background for:
-            </p>
+            <h3>{t("language")}</h3>
+            <div class="chip-row">
+              <button
+                type="button"
+                class="chip-btn"
+                class:selected={lang === "en"}
+                onclick={() => setLang("en")}
+              >
+                English
+              </button>
+              <button
+                type="button"
+                class="chip-btn"
+                class:selected={lang === "ru"}
+                onclick={() => setLang("ru")}
+              >
+                Русский
+              </button>
+            </div>
+          </section>
+
+          <section class="settings-card">
+            <h3>{t("autoLockTitle")}</h3>
+            <p class="hint-text">{t("autoLockHint")}</p>
             <div class="chip-row">
               {#each AUTOLOCK_OPTIONS as opt (opt.value)}
                 <button
@@ -1720,7 +1801,7 @@
                   class:selected={autoLockMinutes === opt.value}
                   onclick={() => setAutoLockSetting(opt.value)}
                 >
-                  {opt.label}
+                  {opt.value === 0 ? t("never") : `${opt.value} ${t("minShort")}`}
                 </button>
               {/each}
             </div>
@@ -1728,11 +1809,9 @@
 
           {#if biometricAvailable}
             <section class="settings-card">
-              <h3>Fingerprint Unlock</h3>
+              <h3>{t("fpTitle")}</h3>
               <p class="hint-text">
-                {status.biometric_enrolled
-                  ? "Fingerprint unlock is active. Passy will prompt for your fingerprint instead of the master password."
-                  : "Use your device fingerprint to unlock Passy quickly without typing your master password."}
+                {status.biometric_enrolled ? t("fpActiveHint") : t("fpInactiveHint")}
               </p>
               {#if status.biometric_enrolled}
                 <button
@@ -1741,7 +1820,7 @@
                   onclick={handleDisableBiometric}
                   disabled={biometricBusy}
                 >
-                  Disable Fingerprint Unlock
+                  {t("disableFp")}
                 </button>
               {:else}
                 <button
@@ -1750,49 +1829,59 @@
                   onclick={handleEnableBiometric}
                   disabled={biometricBusy}
                 >
-                  Enable Fingerprint Unlock
+                  {t("enableFp")}
                 </button>
               {/if}
             </section>
           {/if}
 
           <section class="settings-card">
-            <h3>Sync (PC ↔ Phone over Wi-Fi)</h3>
-            <p class="hint-text">
-              Both devices must be on the same Wi-Fi. No cloud servers, encrypted with a one-time key.
-            </p>
+            <h3>{t("syncTitle")}</h3>
+            <p class="hint-text">{t("syncHint")}</p>
 
-            <div class="btn-row">
-              <button
-                class="primary-btn"
-                type="button"
-                onclick={() => (syncSession ? stopSyncSend() : startSyncSend())}
-              >
-                {syncSession
-                  ? "Stop Sharing"
-                  : isAndroid
-                    ? "Send to PC"
-                    : "Send to Phone"}
-              </button>
-              {#if isAndroid}
+            {#if isAndroid}
+              <div class="btn-row">
+                <button
+                  class="primary-btn"
+                  type="button"
+                  onclick={handleScanSyncQr}
+                  disabled={scanningQr}
+                >
+                  {scanningQr ? t("scanning") : t("syncFromPc")}
+                </button>
                 <button
                   class="mini-btn accent"
                   type="button"
                   onclick={handleScanSyncQr}
                   disabled={scanningQr}
                 >
-                  {scanningQr ? "Scanning..." : "Sync from PC"}
+                  {scanningQr ? t("scanning") : t("sendToPc")}
                 </button>
-              {:else}
+              </div>
+            {:else}
+              <div class="btn-row">
                 <button
-                  class="mini-btn"
+                  class="primary-btn"
                   type="button"
-                  onclick={handleSyncReceive}
+                  onclick={() =>
+                    syncMode === "send" ? stopSyncSend() : startSyncSend()
+                  }
                 >
-                  Sync from Phone
+                  {syncMode === "send" ? t("stopSharing") : t("sendToPhone")}
                 </button>
-              {/if}
-            </div>
+                <button
+                  class="mini-btn accent"
+                  type="button"
+                  onclick={() =>
+                    syncMode === "receive"
+                      ? stopSyncSend()
+                      : startSyncReceiveServer()
+                  }
+                >
+                  {syncMode === "receive" ? t("stopSharing") : t("syncFromPhone")}
+                </button>
+              </div>
+            {/if}
 
             {#if syncSession}
               <div class="qr-box">
@@ -1803,17 +1892,17 @@
                 type="button"
                 onclick={() => syncSession && copyField("sync-uri", syncSession.uri, "Sync link")}
               >
-                Copy Sync Link
+                {t("copySyncLink")}
               </button>
             {/if}
 
             <div class="input-with-action" style="margin-top: 4px;">
               <input
                 class="field-input"
-                placeholder="Paste passy-sync:// link"
+                placeholder={t("pasteSyncPlaceholder")}
                 bind:value={syncUriInput}
               />
-              <button class="mini-btn" onclick={handleSyncReceive}>Pull</button>
+              <button class="mini-btn" onclick={handleSyncReceive}>{t("pull")}</button>
             </div>
             {#if syncStatus}
               <div class="hint-text">{syncStatus}</div>
@@ -1821,26 +1910,26 @@
           </section>
 
           <section class="settings-card">
-            <h3>Export / Import</h3>
+            <h3>{t("exportImport")}</h3>
             <input
               class="field-input"
               type="password"
-              placeholder="Backup password (for encrypted)"
+              placeholder={t("backupPasswordPlaceholder")}
               bind:value={transferPassword}
             />
             <textarea
               class="field-input area"
               rows="3"
-              placeholder="Paste encrypted backup, Passy JSON, or Bitwarden JSON..."
+              placeholder={t("pasteBackupPlaceholder")}
               bind:value={transferPayload}
             ></textarea>
             <div class="btn-row">
-              <button class="mini-btn" onclick={handleExportEncrypted}>Export .passy</button>
-              <button class="mini-btn" onclick={handleImportEncrypted}>Import .passy</button>
+              <button class="mini-btn" onclick={handleExportEncrypted}>{t("exportPassy")}</button>
+              <button class="mini-btn" onclick={handleImportEncrypted}>{t("importPassy")}</button>
             </div>
             <div class="btn-row">
-              <button class="mini-btn" onclick={handleExportJson}>Export JSON</button>
-              <button class="mini-btn" onclick={handleImportJson}>Import JSON</button>
+              <button class="mini-btn" onclick={handleExportJson}>{t("exportJson")}</button>
+              <button class="mini-btn" onclick={handleImportJson}>{t("importJson")}</button>
             </div>
             {#if transferStatus}
               <div class="hint-text">{transferStatus}</div>
@@ -1850,23 +1939,21 @@
           <section class="settings-card">
             {#if !isAndroid}
               <div class="meta-row">
-                <span>Quick Hotkey (Windows)</span>
+                <span>{t("quickHotkey")}</span>
                 <strong>{status.hotkey}</strong>
               </div>
             {/if}
-            <button class="mini-btn full" onclick={handleLock}>Lock Vault Now</button>
+            <button class="mini-btn full" onclick={handleLock}>{t("lockNow")}</button>
           </section>
 
           <section class="settings-card danger-zone">
-            <h3>Danger Zone</h3>
-            <p class="hint-text">
-              Clear all saved accounts or completely wipe the vault file and start fresh.
-            </p>
+            <h3>{t("dangerZone")}</h3>
+            <p class="hint-text">{t("dangerHint")}</p>
             <button class="danger-btn" onclick={() => handleResetVault(false)}>
-              {confirmResetStep === "clear" ? "Tap again to clear ALL accounts" : "Clear All Accounts"}
+              {confirmResetStep === "clear" ? t("confirmClearAll") : t("clearAllAccounts")}
             </button>
             <button class="danger-btn solid" onclick={() => handleResetVault(true)}>
-              {confirmResetStep === "factory" ? "Tap again to DELETE entire vault" : "Reset Everything (Delete Vault)"}
+              {confirmResetStep === "factory" ? t("confirmResetAll") : t("resetEverything")}
             </button>
           </section>
         </div>
@@ -1943,15 +2030,15 @@
         onkeydown={(e) => e.stopPropagation()}
       >
         <div class="sheet-handle"></div>
-        <h3 class="sheet-title">Edit "{sheetService}"</h3>
+        <h3 class="sheet-title">{t("editServiceTitle")} "{sheetService}"</h3>
         <form class="sheet-form" onsubmit={handleRenameService}>
           <input
             class="field-input"
-            placeholder="Service name"
+            placeholder={t("service")}
             bind:value={renameValue}
           />
           <button class="primary-btn" type="submit" disabled={sheetBusy}>
-            Rename Service
+            {t("renameService")}
           </button>
         </form>
         <button
@@ -1961,11 +2048,11 @@
           disabled={sheetBusy}
         >
           {confirmDeleteService
-            ? `Tap again to delete "${sheetService}" & all its accounts`
-            : `Delete "${sheetService}"`}
+            ? t("confirmDeleteService")
+            : `${t("deleteService")} "${sheetService}"`}
         </button>
         <button class="mini-btn full" type="button" onclick={closeServiceSheet}>
-          Cancel
+          {t("cancel")}
         </button>
       </div>
     </div>

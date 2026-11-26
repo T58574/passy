@@ -148,6 +148,10 @@ export const api = {
   stopWifiSync: () => invoke<void>("stop_wifi_sync"),
   receiveWifiSync: (syncUri: string) =>
     invoke<MergeReport>("receive_wifi_sync", { syncUri }),
+  startWifiReceive: (timeoutSecs = 120) =>
+    invoke<SyncSessionInfo>("start_wifi_receive", { timeoutSecs }),
+  pushWifiSync: (pushUri: string) =>
+    invoke<void>("push_wifi_sync", { pushUri }),
   runLocalAudit: () => invoke<SecurityAuditReport>("run_local_audit"),
   checkPasswordBreaches: () =>
     invoke<SecurityAuditReport>("check_password_breaches"),

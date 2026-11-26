@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::sync::Mutex;
 use vault_core::{
@@ -471,6 +471,74 @@ async fn receive_wifi_sync(
 }
 
 #[tauri::command]
+async fn start_wifi_receive(
+    timeout_secs: Option<u64>,
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<SyncSessionInfo, String> {
+    let mut guard = state.lock().await;
+    if guard.vault.is_none() {
+        return Err("Vault is locked".into());
+    }
+    if let Some(prev) = guard.sync_server.take() {
+        prev.stop();
+    }
+    let (server, rx) = sync::start_wifi_receive_server(timeout_secs.unwrap_or(120))
+        .await
+        .map_err(|e| e.to_string())?;
+    let info = server.info.clone();
+    guard.sync_server = Some(server);
+
+    let state_clone = state.inner().clone();
+    let app_clone = app.clone();
+    tokio::spawn(async move {
+        if let Ok(result) = rx.await {
+            match result {
+                Ok(incoming) => {
+                    let mut guard = state_clone.lock().await;
+                    guard.sync_server = None;
+                    let merge_res = (|| -> Result<MergeReport, String> {
+                        let report = {
+                            let vault = guard.vault.as_mut().ok_or("Vault is locked")?;
+                            vault.merge(incoming)
+                        };
+                        guard.save()?;
+                        Ok(report)
+                    })();
+                    match merge_res {
+                        Ok(report) => {
+                            let _ = app_clone.emit("wifi-sync-received", report);
+                        }
+                        Err(err) => {
+                            let _ = app_clone.emit("wifi-sync-error", err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = app_clone.emit("wifi-sync-error", err.to_string());
+                }
+            }
+        }
+    });
+
+    Ok(info)
+}
+
+#[tauri::command]
+async fn push_wifi_sync(
+    push_uri: String,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    let vault = {
+        let guard = state.lock().await;
+        guard.vault.as_ref().ok_or("Vault is locked")?.clone()
+    };
+    sync::push_vault_to_sync_uri(&vault, &push_uri)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn run_local_audit(state: State<'_, SharedState>) -> Result<SecurityAuditReport, String> {
     let guard = state.lock().await;
     let vault = guard.vault.as_ref().ok_or("Vault is locked")?;
@@ -633,6 +701,8 @@ pub fn run() {
             start_wifi_sync,
             stop_wifi_sync,
             receive_wifi_sync,
+            start_wifi_receive,
+            push_wifi_sync,
             run_local_audit,
             check_password_breaches,
             export_vault_encrypted,
