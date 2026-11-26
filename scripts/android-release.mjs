@@ -9,6 +9,33 @@ const skipBuild = args.has("--sign-only");
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const appDir = path.join(repoRoot, "apps", "passy-app");
+const proguardPath = path.join(
+  appDir,
+  "src-tauri",
+  "gen",
+  "android",
+  "app",
+  "proguard-rules.pro"
+);
+const PROGUARD_KEEP_RULES = `# Auto-managed by scripts/android-release.mjs
+# Prevent R8 full mode from stripping CameraX, ML Kit, and Tauri plugin reflection classes.
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-keep class app.tauri.** { *; }
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.** { *; }
+-keep class androidx.camera.** { *; }
+-keep class com.google.zxing.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+-dontwarn androidx.camera.**
+`;
+
+function ensureProguardRules() {
+  if (fs.existsSync(path.dirname(proguardPath))) {
+    fs.writeFileSync(proguardPath, PROGUARD_KEEP_RULES, "utf8");
+  }
+}
+
 const unsignedApk = path.join(
   appDir,
   "src-tauri",
@@ -59,6 +86,7 @@ function findApkSigner() {
 }
 
 if (!skipBuild) {
+  ensureProguardRules();
   run("npm", ["--prefix", appDir, "run", "tauri", "--", "android", "build", "--apk", "--target", "aarch64"]);
 }
 
