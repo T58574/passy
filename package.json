@@ -6,6 +6,11 @@
     "dev": "npm --prefix apps/passy-app run dev",
     "build": "npm --prefix apps/passy-app run build",
     "check": "npm --prefix apps/passy-app run check",
-    "tauri": "npm --prefix apps/passy-app run tauri --"
+    "tauri": "npm --prefix apps/passy-app run tauri --",
+    "win:dev": "npm --prefix apps/passy-app run tauri -- dev",
+    "win:build": "npm --prefix apps/passy-app run tauri -- build",
+    "android:init": "npm --prefix apps/passy-app run tauri -- android init",
+    "android:dev": "npm --prefix apps/passy-app run tauri -- android dev",
+    "android:build": "npm --prefix apps/passy-app run tauri -- android build --apk"
   }
 }
