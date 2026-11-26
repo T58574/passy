@@ -31,7 +31,7 @@ pub struct SecurityAuditReport {
 /// Fast offline hygiene check (weak passwords, reused passwords, missing 2FA).
 pub fn local_audit(vault: &Vault) -> SecurityAuditReport {
     let mut password_freq: HashMap<&str, usize> = HashMap::new();
-    for acc in vault.active_accounts() {
+    for acc in vault.active_accounts().filter(|a| !a.totp_only) {
         if !acc.password.is_empty() {
             *password_freq.entry(acc.password.as_str()).or_insert(0) += 1;
         }
@@ -42,7 +42,7 @@ pub fn local_audit(vault: &Vault) -> SecurityAuditReport {
     let mut reused_count = 0;
     let mut missing_2fa_count = 0;
 
-    for acc in vault.active_accounts() {
+    for acc in vault.active_accounts().filter(|a| !a.totp_only) {
         let is_weak = is_weak_password(&acc.password);
         let is_reused = password_freq
             .get(acc.password.as_str())

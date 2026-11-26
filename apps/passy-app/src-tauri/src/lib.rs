@@ -194,7 +194,7 @@ async fn get_service_accounts(
     let needle = service.trim().to_lowercase();
     let mut accounts: Vec<Account> = vault
         .active_accounts()
-        .filter(|a| a.service.trim().to_lowercase() == needle)
+        .filter(|a| !a.totp_only && a.service.trim().to_lowercase() == needle)
         .cloned()
         .collect();
     accounts.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -335,6 +335,24 @@ fn parse_totp_input(input: String) -> Result<Vec<ParsedTotpEntry>, String> {
 }
 
 #[tauri::command]
+async fn list_totp_accounts(state: State<'_, SharedState>) -> Result<Vec<Account>, String> {
+    let guard = state.lock().await;
+    let vault = guard.vault.as_ref().ok_or("Vault is locked")?;
+    let mut items: Vec<Account> = vault
+        .active_accounts()
+        .filter(|a| a.totp.is_some())
+        .cloned()
+        .collect();
+    items.sort_by(|a, b| {
+        a.service
+            .to_lowercase()
+            .cmp(&b.service.to_lowercase())
+            .then_with(|| a.username.to_lowercase().cmp(&b.username.to_lowercase()))
+    });
+    Ok(items)
+}
+
+#[tauri::command]
 async fn import_totp_entries(
     input: String,
     state: State<'_, SharedState>,
@@ -345,6 +363,16 @@ async fn import_totp_entries(
         let vault = guard.vault.as_mut().ok_or("Vault is locked")?;
         let mut added = 0;
         for entry in entries {
+            // Avoid exact duplicate secret if user scans the same QR twice.
+            let already_exists = vault.active_accounts().any(|a| {
+                a.totp
+                    .as_ref()
+                    .map(|t| t.secret.eq_ignore_ascii_case(&entry.config.secret))
+                    .unwrap_or(false)
+            });
+            if already_exists {
+                continue;
+            }
             let service = if entry.service.is_empty() {
                 "Authenticator".to_string()
             } else {
@@ -355,7 +383,8 @@ async fn import_totp_entries(
                 username: entry.username,
                 password: String::new(),
                 totp: Some(entry.config),
-                notes: "Imported from 2FA".into(),
+                notes: String::new(),
+                totp_only: true,
             });
             added += 1;
         }
@@ -587,6 +616,7 @@ pub fn run() {
             unlock_vault,
             lock_vault,
             list_services,
+            list_totp_accounts,
             get_service_accounts,
             search_accounts,
             add_account,

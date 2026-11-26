@@ -46,6 +46,7 @@ pub fn import_json(target: &mut Vault, json_str: &str) -> Result<MergeReport> {
             password: login.password.unwrap_or_default(),
             totp: totp_cfg,
             notes: item.notes.unwrap_or_default(),
+            totp_only: false,
         });
         added += 1;
     }

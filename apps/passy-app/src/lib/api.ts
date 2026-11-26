@@ -20,6 +20,7 @@ export interface Account {
   created_at: string;
   updated_at: string;
   deleted: boolean;
+  totp_only?: boolean;
 }
 
 export interface ServiceGradient {
@@ -101,6 +102,7 @@ export interface NewAccountInput {
   password: string;
   totp?: TotpConfig | null;
   notes: string;
+  totp_only?: boolean;
 }
 
 export interface UpdateAccountInput extends NewAccountInput {
@@ -115,6 +117,7 @@ export const api = {
     invoke<VaultStatus>("unlock_vault", { masterPassword }),
   lockVault: () => invoke<void>("lock_vault"),
   listServices: () => invoke<ServiceSummary[]>("list_services"),
+  listTotpAccounts: () => invoke<Account[]>("list_totp_accounts"),
   getServiceAccounts: (service: string) =>
     invoke<ServiceView>("get_service_accounts", { service }),
   searchAccounts: (query: string) =>

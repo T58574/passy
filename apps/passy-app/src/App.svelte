@@ -5,6 +5,12 @@
     checkStatus as checkBiometricStatus,
   } from "@tauri-apps/plugin-biometric";
   import {
+    Format,
+    checkPermissions as checkCameraPermissions,
+    requestPermissions as requestCameraPermissions,
+    scan as scanBarcode,
+  } from "@tauri-apps/plugin-barcode-scanner";
+  import {
     api,
     formatDate,
     formatTotpCode,
@@ -19,7 +25,7 @@
     type VaultStatus,
   } from "./lib/api";
 
-  type Tab = "search" | "service" | "add" | "audit" | "settings";
+  type Tab = "search" | "service" | "totp" | "add" | "audit" | "settings";
   type NavState = {
     tab: Tab;
     serviceName: string | null;
@@ -55,6 +61,16 @@
   let totpMap = $state<Record<string, TotpCode>>({});
   let copiedKey = $state<string | null>(null);
   let toastMessage = $state<string | null>(null);
+
+  // Dedicated 2FA tab state
+  let totpAccounts = $state<Account[]>([]);
+  let totpSearch = $state("");
+  let showAddTotpPanel = $state(false);
+  let newTotpService = $state("");
+  let newTotpUsername = $state("");
+  let newTotpInput = $state("");
+  let totpFormError = $state("");
+  let scanningQr = $state(false);
 
   // Service rename / delete sheet
   let sheetService = $state<string | null>(null);
@@ -182,6 +198,9 @@
           await refreshTotpCodes();
           return;
         }
+      } else if (saved.tab === "totp") {
+        await openTotpTab(false);
+        return;
       } else if (saved.tab === "audit") {
         await openAuditTab(false);
         return;
@@ -233,6 +252,8 @@
           expandedId = state.expandedId ?? null;
           tab = "service";
           await refreshTotpCodes();
+        } else if (state.tab === "totp") {
+          await openTotpTab(false);
         } else if (state.tab === "audit") {
           await openAuditTab(false);
         } else if (state.tab === "settings") {
@@ -631,9 +652,15 @@
   }
 
   async function refreshTotpCodes() {
-    if (!currentService) return;
+    const list: Account[] =
+      tab === "totp"
+        ? totpAccounts
+        : currentService
+          ? currentService.accounts
+          : [];
+    if (list.length === 0) return;
     const next: Record<string, TotpCode> = {};
-    for (const acc of currentService.accounts) {
+    for (const acc of list) {
       if (acc.totp) {
         try {
           next[acc.id] = await api.getTotpCode(acc.totp);
@@ -644,6 +671,141 @@
     }
     totpMap = next;
   }
+
+  async function scanQrCode(): Promise<string | null> {
+    if (!isAndroid || scanningQr) return null;
+    scanningQr = true;
+    try {
+      const perm = await checkCameraPermissions();
+      if (perm !== "granted") {
+        const req = await requestCameraPermissions();
+        if (req !== "granted") {
+          showToast("Camera permission denied");
+          return null;
+        }
+      }
+      const scanned = await scanBarcode({
+        windowed: false,
+        formats: [Format.QRCode],
+      });
+      return scanned.content?.trim() || null;
+    } catch (err) {
+      const msg = String(err);
+      if (!/cancel/i.test(msg)) {
+        showToast(`QR scan failed: ${msg}`);
+      }
+      return null;
+    } finally {
+      scanningQr = false;
+    }
+  }
+
+  async function openTotpTab(pushHistory = true) {
+    tab = "totp";
+    showAddTotpPanel = false;
+    totpFormError = "";
+    if (pushHistory) pushNavHistory();
+    totpAccounts = await api.listTotpAccounts();
+    await refreshTotpCodes();
+  }
+
+  async function handleScanGoogleAuthQr() {
+    const content = await scanQrCode();
+    if (!content) return;
+    try {
+      const added = await api.importTotpEntries(content);
+      totpAccounts = await api.listTotpAccounts();
+      await refreshTotpCodes();
+      showToast(
+        added > 0
+          ? `Imported ${added} 2FA code${added === 1 ? "" : "s"}`
+          : "All codes from this QR are already in Passy"
+      );
+    } catch (err) {
+      showToast(`Not a valid 2FA QR: ${err}`);
+    }
+  }
+
+  async function handleAddTotpSubmit(e: Event) {
+    e.preventDefault();
+    totpFormError = "";
+    const raw = newTotpInput.trim();
+    if (!raw) {
+      totpFormError = "Paste a Google Auth URI or Base32 secret";
+      return;
+    }
+    try {
+      if (raw.startsWith("otpauth://") || raw.startsWith("otpauth-migration://")) {
+        const added = await api.importTotpEntries(raw);
+        totpAccounts = await api.listTotpAccounts();
+        await refreshTotpCodes();
+        newTotpInput = "";
+        newTotpService = "";
+        newTotpUsername = "";
+        showAddTotpPanel = false;
+        showToast(
+          added > 0
+            ? `Imported ${added} 2FA code${added === 1 ? "" : "s"}`
+            : "Already imported"
+        );
+      } else {
+        const parsed = await api.parseTotpInput(raw);
+        const cfg = parsed[0]?.config;
+        if (!cfg) {
+          totpFormError = "Invalid Base32 secret";
+          return;
+        }
+        await api.addAccount({
+          service: newTotpService.trim() || "Authenticator",
+          username: newTotpUsername.trim(),
+          password: "",
+          totp: cfg,
+          notes: "",
+          totp_only: true,
+        });
+        totpAccounts = await api.listTotpAccounts();
+        await refreshTotpCodes();
+        newTotpInput = "";
+        newTotpService = "";
+        newTotpUsername = "";
+        showAddTotpPanel = false;
+        showToast("2FA code added");
+      }
+    } catch (err) {
+      totpFormError = String(err);
+    }
+  }
+
+  async function handleDeleteTotpItem(acc: Account) {
+    await api.deleteAccount(acc.id);
+    totpAccounts = await api.listTotpAccounts();
+    await loadServices();
+    showToast("2FA entry deleted");
+  }
+
+  async function handleScanSyncQr() {
+    const content = await scanQrCode();
+    if (!content) return;
+    syncUriInput = content;
+    await handleSyncReceive();
+  }
+
+  async function handleScanAccountTotpQr() {
+    const content = await scanQrCode();
+    if (!content) return;
+    formTotpInput = content;
+    showToast("2FA QR scanned");
+  }
+
+  const filteredTotpAccounts = $derived.by(() => {
+    const q = totpSearch.trim().toLowerCase();
+    if (!q) return totpAccounts;
+    return totpAccounts.filter(
+      (a) =>
+        a.service.toLowerCase().includes(q) ||
+        a.username.toLowerCase().includes(q)
+    );
+  });
 
   function openAddForm(prefillService = "") {
     editingAccountId = null;
@@ -874,7 +1036,7 @@
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     totpTimer = setInterval(() => {
-      if (tab === "service" && currentService) {
+      if (tab === "totp" || (tab === "service" && currentService)) {
         void refreshTotpCodes();
       }
     }, 1000);
@@ -1231,6 +1393,143 @@
           {/each}
         </div>
       </div>
+    {:else if tab === "totp"}
+      <!-- Dedicated 2FA / Google Authenticator Page -->
+      <div class="panel totp-panel">
+        <div class="panel-header between">
+          <span class="panel-title">2FA Codes</span>
+          <div class="totp-header-actions">
+            {#if isAndroid}
+              <button
+                class="mini-btn accent"
+                type="button"
+                onclick={handleScanGoogleAuthQr}
+                disabled={scanningQr}
+              >
+                {scanningQr ? "Scanning..." : "Scan QR"}
+              </button>
+            {/if}
+            <button
+              class="mini-btn"
+              type="button"
+              onclick={() => (showAddTotpPanel = !showAddTotpPanel)}
+            >
+              {showAddTotpPanel ? "Close" : "+ Add"}
+            </button>
+          </div>
+        </div>
+
+        {#if showAddTotpPanel}
+          <form class="settings-card" onsubmit={handleAddTotpSubmit}>
+            <p class="hint-text">
+              Paste a Google Authenticator export URI (<code>otpauth-migration://</code>), standard <code>otpauth://</code>, or enter a Base32 key manually.
+            </p>
+            <input
+              class="field-input"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder="otpauth-migration://, otpauth:// or Base32 secret"
+              bind:value={newTotpInput}
+            />
+            {#if newTotpInput.trim() && !newTotpInput.trim().startsWith("otpauth")}
+              <div class="btn-row">
+                <input
+                  class="field-input"
+                  placeholder="Service (e.g. Steam)"
+                  bind:value={newTotpService}
+                />
+                <input
+                  class="field-input"
+                  placeholder="Account / email"
+                  bind:value={newTotpUsername}
+                />
+              </div>
+            {/if}
+            {#if totpFormError}
+              <div class="error-text">{totpFormError}</div>
+            {/if}
+            <button class="primary-btn" type="submit">Import / Add 2FA</button>
+          </form>
+        {/if}
+
+        {#if totpAccounts.length > 0}
+          <div class="search-box">
+            <input
+              class="search-input"
+              type="search"
+              placeholder="Filter 2FA codes"
+              bind:value={totpSearch}
+            />
+          </div>
+        {/if}
+
+        <div class="list-scroll">
+          {#if totpAccounts.length === 0}
+            <div class="empty-state">
+              <p>No 2FA codes yet.</p>
+              {#if isAndroid}
+                <button class="primary-btn" onclick={handleScanGoogleAuthQr}>
+                  Scan Google Auth QR
+                </button>
+              {:else}
+                <button class="primary-btn" onclick={() => (showAddTotpPanel = true)}>
+                  Add or Import 2FA
+                </button>
+              {/if}
+            </div>
+          {:else if filteredTotpAccounts.length === 0}
+            <div class="empty-hint">No matching 2FA codes</div>
+          {:else}
+            {#each filteredTotpAccounts as acc (acc.id)}
+              {@const code = totpMap[acc.id]}
+              <div class="account-card totp-list-card">
+                <button
+                  class="tap-field totp-block"
+                  class:copied={copiedKey === `tab:${acc.id}`}
+                  onclick={() => code && copyField(`tab:${acc.id}`, code.code, `${acc.service} 2FA`)}
+                >
+                  <div class="totp-card-top">
+                    <div class="acc-main">
+                      <span class="totp-service-name">{acc.service}</span>
+                      {#if acc.username}
+                        <span class="acc-date">{acc.username}</span>
+                      {/if}
+                    </div>
+                    {#if code}
+                      <span class="totp-sec">
+                        {copiedKey === `tab:${acc.id}` ? "Copied" : `${code.remaining_seconds}s`}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if code}
+                    <span class="totp-code">{formatTotpCode(code.code)}</span>
+                    <div class="totp-bar-track">
+                      <div
+                        class="totp-bar-fill"
+                        class:expiring={code.remaining_seconds <= 5}
+                        style:width={`${(code.remaining_seconds / code.period) * 100}%`}
+                      ></div>
+                    </div>
+                  {/if}
+                </button>
+                {#if acc.totp_only}
+                  <button
+                    class="edit-icon"
+                    aria-label="Delete 2FA"
+                    onclick={() => handleDeleteTotpItem(acc)}
+                  >
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                      <path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12ZM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4Z" />
+                    </svg>
+                  </button>
+                {/if}
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
     {:else if tab === "add"}
       <!-- Add / Edit Account -->
       <div class="panel form-panel">
@@ -1280,18 +1579,30 @@
             </div>
           </div>
 
-          <label class="form-group">
+          <div class="form-group">
             <span>2FA Secret or Google Auth URI (optional)</span>
-            <input
-              class="field-input"
-              autocomplete="off"
-              autocorrect="off"
-              autocapitalize="off"
-              spellcheck="false"
-              placeholder="Base32 key, otpauth:// or otpauth-migration://"
-              bind:value={formTotpInput}
-            />
-          </label>
+            <div class="input-with-action">
+              <input
+                class="field-input"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                placeholder="Base32 key, otpauth:// or otpauth-migration://"
+                bind:value={formTotpInput}
+              />
+              {#if isAndroid}
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onclick={handleScanAccountTotpQr}
+                  disabled={scanningQr}
+                >
+                  QR
+                </button>
+              {/if}
+            </div>
+          </div>
 
           <label class="form-group">
             <span>Notes</span>
@@ -1446,24 +1757,60 @@
           {/if}
 
           <section class="settings-card">
-            <h3>QR + Local Wi-Fi Sync</h3>
+            <h3>Sync (PC ↔ Phone over Wi-Fi)</h3>
             <p class="hint-text">
-              Send your encrypted vault directly to your phone over local Wi-Fi without cloud servers.
+              Both devices must be on the same Wi-Fi. No cloud servers, encrypted with a one-time key.
             </p>
 
-            {#if !syncSession}
-              <button class="primary-btn" onclick={startSyncSend}>Show Sync QR</button>
-            {:else}
+            <div class="btn-row">
+              <button
+                class="primary-btn"
+                type="button"
+                onclick={() => (syncSession ? stopSyncSend() : startSyncSend())}
+              >
+                {syncSession
+                  ? "Stop Sharing"
+                  : isAndroid
+                    ? "Send to PC"
+                    : "Send to Phone"}
+              </button>
+              {#if isAndroid}
+                <button
+                  class="mini-btn accent"
+                  type="button"
+                  onclick={handleScanSyncQr}
+                  disabled={scanningQr}
+                >
+                  {scanningQr ? "Scanning..." : "Sync from PC"}
+                </button>
+              {:else}
+                <button
+                  class="mini-btn"
+                  type="button"
+                  onclick={handleSyncReceive}
+                >
+                  Sync from Phone
+                </button>
+              {/if}
+            </div>
+
+            {#if syncSession}
               <div class="qr-box">
                 {@html syncSession.qr_svg}
               </div>
-              <button class="mini-btn full" onclick={stopSyncSend}>Stop Sync Server</button>
+              <button
+                class="mini-btn full"
+                type="button"
+                onclick={() => syncSession && copyField("sync-uri", syncSession.uri, "Sync link")}
+              >
+                Copy Sync Link
+              </button>
             {/if}
 
-            <div class="input-with-action" style="margin-top: 8px;">
+            <div class="input-with-action" style="margin-top: 4px;">
               <input
                 class="field-input"
-                placeholder="Paste passy-sync:// URI"
+                placeholder="Paste passy-sync:// link"
                 bind:value={syncUriInput}
               />
               <button class="mini-btn" onclick={handleSyncReceive}>Pull</button>
@@ -1527,7 +1874,7 @@
     {/if}
   </main>
 
-  <!-- Bottom Navigation Bar -->
+  <!-- Bottom Navigation Bar (Search, 2FA, +, Audit) -->
   {#if status?.unlocked}
     <nav class="bottom-nav">
       <button
@@ -1536,9 +1883,21 @@
         aria-label="Search"
         onclick={() => openSearchTab()}
       >
-        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.4">
+        <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="2.3">
           <circle cx="11" cy="11" r="7" />
           <path d="m20 20-3.5-3.5" />
+        </svg>
+      </button>
+
+      <button
+        class="nav-btn"
+        class:active={tab === "totp"}
+        aria-label="2FA Codes"
+        onclick={() => openTotpTab()}
+      >
+        <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l7 4v5c0 5-3.5 8.5-7 9-3.5-.5-7-4-7-9V7l7-4z" />
+          <path d="M9.5 12l2 2 3.5-4" />
         </svg>
       </button>
 
@@ -1548,7 +1907,7 @@
         aria-label="Add account"
         onclick={() => openAddForm(tab === "service" && currentService ? currentService.service : "")}
       >
-        <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor">
+        <svg viewBox="0 0 24 24" width="25" height="25" fill="currentColor">
           <path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm5 11h-4v4h-2v-4H7v-2h4V7h2v4h4Z" />
         </svg>
       </button>
@@ -1559,7 +1918,7 @@
         aria-label="Security audit"
         onclick={() => openAuditTab()}
       >
-        <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+        <svg viewBox="0 0 24 24" width="23" height="23" fill="currentColor">
           <path d="M21 5c-1.11-.35-2.33-.5-3.5-.5-1.95 0-4.05.4-5.5 1.5-1.45-1.1-3.55-1.5-5.5-1.5S2.45 4.9 1 6v14.65c0 .25.25.5.5.5.1 0 .15-.05.25-.05C3.1 20.45 5.05 20 6.5 20c1.95 0 4.05.4 5.5 1.5 1.35-.85 3.8-1.5 5.5-1.5 1.65 0 3.35.3 4.75 1.05.1.05.15.05.25.05.25 0 .5-.25.5-.5V6c-.6-.45-1.25-.75-2-1Zm0 13.5c-1.1-.35-2.3-.5-3.5-.5-1.7 0-4.15.65-5.5 1.5V8c1.35-.85 3.8-1.5 5.5-1.5 1.2 0 2.4.15 3.5.5v11.5Z" />
         </svg>
       </button>
@@ -1711,6 +2070,39 @@
       radial-gradient(120% 80% at 14% 0%, rgba(52, 128, 148, 0.42) 0%, transparent 60%),
       radial-gradient(110% 80% at 92% 100%, rgba(62, 84, 148, 0.34) 0%, transparent 62%),
       linear-gradient(165deg, #16222c 0%, #10131b 100%);
+  }
+
+  .totp-panel {
+    background:
+      radial-gradient(120% 80% at 12% 0%, rgba(68, 118, 210, 0.42) 0%, transparent 60%),
+      radial-gradient(110% 80% at 90% 96%, rgba(44, 152, 118, 0.36) 0%, transparent 62%),
+      linear-gradient(165deg, #171f2e 0%, #10151b 100%);
+  }
+
+  .totp-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .totp-list-card {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .totp-card-top {
+    width: 100%;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .totp-service-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
   }
 
   .panel-header {
@@ -2310,9 +2702,9 @@
 
   .bottom-nav {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     align-items: center;
-    padding: 4px 12px 2px;
+    padding: 4px 8px 2px;
   }
 
   .nav-btn {

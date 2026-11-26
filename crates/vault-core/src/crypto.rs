@@ -174,6 +174,7 @@ mod tests {
             password: "super-secret-password".into(),
             totp: None,
             notes: "main account".into(),
+            totp_only: false,
         });
 
         let blob = encrypt_vault_with_params(&vault, "master123", 8 * 1024, 1, 1).unwrap();

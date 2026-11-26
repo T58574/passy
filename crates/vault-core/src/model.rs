@@ -76,6 +76,9 @@ pub struct Account {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub deleted: bool,
+    /// When true, this entry lives exclusively in the dedicated 2FA tab (e.g. imported from Google Auth).
+    #[serde(default)]
+    pub totp_only: bool,
 }
 
 impl Zeroize for Account {
@@ -98,6 +101,8 @@ pub struct NewAccountInput {
     pub totp: Option<TotpConfig>,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub totp_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +179,7 @@ impl Vault {
             created_at: now,
             updated_at: now,
             deleted: false,
+            totp_only: input.totp_only,
         };
         self.accounts.push(account.clone());
         self.updated_at = now;
@@ -265,7 +271,7 @@ impl Vault {
     pub fn services(&self) -> Vec<ServiceSummary> {
         let mut counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
-        for acc in self.active_accounts() {
+        for acc in self.active_accounts().filter(|a| !a.totp_only) {
             let key = if acc.service.is_empty() {
                 "Other".to_string()
             } else {

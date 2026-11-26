@@ -215,6 +215,7 @@ mod tests {
             password: "strong-password-123!".into(),
             totp: None,
             notes: "synced".into(),
+            totp_only: false,
         });
 
         let server = start_wifi_sync_server(&vault, 15).await.unwrap();
